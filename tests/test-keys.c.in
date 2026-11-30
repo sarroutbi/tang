@@ -1036,6 +1036,100 @@ test_read_keys_alg_removed_exc_heals(void)
     umask(old_umask);
 }
 
+/* An ECMR key that looks like a signer -- key_ops carrying sign or
+ * verify next to deriveKey -- must not be published as an exchange
+ * key: jose_jwk_pub strips sign but keeps verify, so the
+ * advertisement would carry a verify key nothing signs with, and
+ * jose jws ver -a refuses the whole advertisement when a verify key
+ * has no matching signature. Every new binding would fail client
+ * side while the server keeps looking healthy. The keys still pass
+ * the shared recovery predicate, so recovery keeps serving them and
+ * the healing trigger stays quiet: only publication is refused. */
+static void
+test_read_keys_signer_looking_exc_not_advertised(void)
+{
+    mode_t old_umask = umask(0022);
+    __attribute__((cleanup(cleanup_str))) char* newdir = create_tempdir();
+    ASSERT(newdir);
+
+    json_auto_t* sig = jwk_generate("ES512");
+    ASSERT(sig);
+    char sig_path[PATH_MAX];
+    snprintf(sig_path, PATH_MAX, "%s/sig.jwk", newdir);
+    ASSERT(json_dump_file(sig, sig_path, 0) == 0);
+
+    json_auto_t* exc = jwk_generate("ECMR");
+    ASSERT(exc);
+    __attribute__((cleanup(cleanup_str))) char* exc_thp =
+        jwk_thumbprint(exc, "S256");
+    ASSERT(exc_thp);
+    char exc_path[PATH_MAX];
+    snprintf(exc_path, PATH_MAX, "%s/%s.jwk", newdir, exc_thp);
+    ASSERT(json_dump_file(exc, exc_path, 0) == 0);
+
+    /* kty EC, alg ECMR, key_ops [deriveKey, sign, verify]: passes
+     * the sign+verify permission check, fails the signature probe
+     * (no signature algorithm can be inferred for ECMR), and passes
+     * the recovery predicate. */
+    json_auto_t* signer_looking = jwk_generate("ECMR");
+    ASSERT(signer_looking);
+    ASSERT(json_object_set_new(signer_looking, "key_ops",
+                               json_pack("[s,s,s]", "deriveKey",
+                                         "sign", "verify")) == 0);
+    __attribute__((cleanup(cleanup_str))) char* signer_looking_thp =
+        jwk_thumbprint(signer_looking, "S256");
+    ASSERT(signer_looking_thp);
+    char signer_looking_path[PATH_MAX];
+    snprintf(signer_looking_path, PATH_MAX, "%s/%s.jwk", newdir,
+             signer_looking_thp);
+    ASSERT(json_dump_file(signer_looking, signer_looking_path, 0) == 0);
+
+    /* key_ops [deriveKey, verify]: no sign at all, but the
+     * advertisement would still carry a verify key nothing signs
+     * with. */
+    json_auto_t* verify_looking = jwk_generate("ECMR");
+    ASSERT(verify_looking);
+    ASSERT(json_object_set_new(verify_looking, "key_ops",
+                               json_pack("[s,s]", "deriveKey",
+                                         "verify")) == 0);
+    __attribute__((cleanup(cleanup_str))) char* verify_looking_thp =
+        jwk_thumbprint(verify_looking, "S256");
+    ASSERT(verify_looking_thp);
+    char verify_looking_path[PATH_MAX];
+    snprintf(verify_looking_path, PATH_MAX, "%s/%s.jwk", newdir,
+             verify_looking_thp);
+    ASSERT(json_dump_file(verify_looking, verify_looking_path, 0) == 0);
+
+    __attribute__((cleanup(cleanup_tang_keys_info))) struct tang_keys_info* tki =
+        read_keys(newdir);
+    ASSERT_WITH_MSG(tki, "a usable signer must keep the store alive");
+    /* The rogue keys count as deriving keys, so the healing trigger
+     * stays quiet and no new key set is generated. */
+    ASSERT(tki->m_keys_count == 4);
+
+    size_t idx;
+    json_t* jwk;
+    int has_complete_exc = 0;
+    json_array_foreach(tki->m_payload, idx, jwk) {
+        __attribute__((cleanup(cleanup_str))) char* thp =
+            jwk_thumbprint(jwk, "S256");
+        ASSERT_WITH_MSG(thp && strcmp(thp, signer_looking_thp) != 0,
+                        "ECMR key with sign/verify permissions advertised "
+                        "in the payload");
+        ASSERT_WITH_MSG(thp && strcmp(thp, verify_looking_thp) != 0,
+                        "ECMR key with verify permission advertised in "
+                        "the payload");
+        if (thp && strcmp(thp, exc_thp) == 0) {
+            has_complete_exc = 1;
+        }
+    }
+    ASSERT_WITH_MSG(has_complete_exc,
+                    "complete ECMR key missing from the payload");
+
+    remove_tempdir(newdir);
+    umask(old_umask);
+}
+
 static void
 test_prepare_payload_and_sign_null(void)
 {
@@ -1515,6 +1609,7 @@ run_tests(void)
     test_read_keys_for_recovery_rotated_deriving_key();
     test_read_keys_alg_removed_exc_not_advertised();
     test_read_keys_alg_removed_exc_heals();
+    test_read_keys_signer_looking_exc_not_advertised();
     test_is_valid_kem_alg();
     test_create_new_keys_save_failure();
     test_create_new_keys_rollback();

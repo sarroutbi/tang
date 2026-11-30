@@ -307,6 +307,27 @@ jwk_valid_for_ecmr_recovery(const json_t* jwk)
         && jose_jwk_prm(NULL, jwk, true, "deriveKey");
 }
 
+/* True for a JWK explicitly permitted to sign or to verify (req =
+ * true, so an unrestricted key counts as neither). An ECMR key
+ * carrying such a permission must not be published as an exchange
+ * key: jose_jwk_pub strips sign but keeps verify, so the
+ * advertisement would carry a verify key nothing signs with, and
+ * jose jws ver -a refuses the whole advertisement when a verify key
+ * has no matching signature -- every new binding would fail client
+ * side while the server keeps looking healthy. Recovery is not
+ * affected: the shared recovery predicate above does not look at
+ * the sign or verify permissions, so existing bindings keep
+ * unlocking and the healing trigger keeps counting the key. */
+static int
+jwk_has_sign_or_verify_permission(const json_t* jwk)
+{
+    if (!jwk) {
+        return 0;
+    }
+    return jose_jwk_prm(NULL, jwk, true, "sign")
+        || jose_jwk_prm(NULL, jwk, true, "verify");
+}
+
 /* A KEM exchange key is only usable for recovery when it carries
  * complete key material: encapsulation needs the public part, and
  * decapsulation needs the private part. jose_jwk_prm() only inspects
@@ -451,7 +472,8 @@ prepare_payload_and_sign(struct tang_keys_info* tki)
             if (json_array_append(tki->m_payload, jwk) == -1) {
                 continue;
             }
-        } else if (jwk_valid_for_ecmr_recovery(jwk)) {
+        } else if (jwk_valid_for_ecmr_recovery(jwk)
+                   && !jwk_has_sign_or_verify_permission(jwk)) {
             if (json_array_append(tki->m_payload, jwk) == -1) {
                 continue;
             }

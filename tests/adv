@@ -218,6 +218,33 @@ adv_second_phase () {
     [ "${pubonly_leaked}" -eq 0 ]
     rm -f $TMP/db/pubonly-exc.jwk
 
+    # An ECMR key that looks like a signer -- key_ops carrying sign
+    # or verify next to deriveKey -- must not be published as an
+    # exchange key: jose_jwk_pub strips sign but keeps verify, so the
+    # advertisement would carry a verify key nothing signs with, and
+    # jose jws ver -a refuses the whole advertisement when a verify
+    # key has no matching signature. Every new binding would fail
+    # client side while the server keeps looking healthy.
+    jose jwk gen -i '{"alg":"ECMR","key_ops":["deriveKey","sign","verify"]}' \
+        > $TMP/db/rogue-signer-exc.jwk
+    jose jwk gen -i '{"alg":"ECMR","key_ops":["deriveKey","verify"]}' \
+        > $TMP/db/rogue-verify-exc.jwk
+    rogue_signer_thp=$(jose jwk thp -i $TMP/db/rogue-signer-exc.jwk)
+    rogue_verify_thp=$(jose jwk thp -i $TMP/db/rogue-verify-exc.jwk)
+    fetch "${ENDPOINT}"/adv \
+        | jose fmt -j- -Og payload -SyOg keys -f- > "${adv_payload_keys}"
+    rogue_leaked=0
+    while read -r jwk; do
+        thp=$(printf '%s' "$jwk" | jose jwk thp -i-)
+        [ "$thp" != "$rogue_signer_thp" ] || rogue_leaked=1
+        [ "$thp" != "$rogue_verify_thp" ] || rogue_leaked=1
+    done < "${adv_payload_keys}"
+    [ "${rogue_leaked}" -eq 0 ]
+    # The advertisement still validates the way a client does: every
+    # verify key in it has a matching signature.
+    validate "$(fetch "${ENDPOINT}"/adv)"
+    rm -f $TMP/db/rogue-signer-exc.jwk $TMP/db/rogue-verify-exc.jwk
+
     # The default advertisement fetch should succeed and pass verification
     fetch "${ENDPOINT}"/adv
     fetch "${ENDPOINT}"/adv | ver $TMP/db/sig.jwk

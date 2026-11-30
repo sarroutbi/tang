@@ -115,6 +115,10 @@ capture_stderr(const char *tmpdir)
         close(saved);
         return -1;
     }
+    /* freopen() gives stderr a fully buffered heap buffer; keep it
+     * line-diagnostic instead, so a failing assertion aborting inside
+     * the captured window still lands its message in capture.log. */
+    setvbuf(stderr, NULL, _IONBF, 0);
     return saved;
 }
 
@@ -132,6 +136,13 @@ restore_stderr(int saved, const char *tmpdir)
     if (dup2(saved, fileno(stderr)) < 0)
         return NULL;
     close(saved);
+
+    /* The dup2 above only retargets the descriptor: the buffer
+     * freopen() gave stderr survives the restore, and an abort()
+     * after a failed assertion never flushes it, so the diagnostic
+     * message would be lost. Back to the process default of an
+     * unbuffered stderr. */
+    setvbuf(stderr, NULL, _IONBF, 0);
 
     FILE *f = fopen(path, "r");
     if (!f)

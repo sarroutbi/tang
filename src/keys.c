@@ -209,11 +209,12 @@ jwk_valid_for_signing_and_verifying(const json_t* jwk)
     return ret;
 }
 
-/* True for JWKs permitted to sign, the same predicate find_jws()
- * uses for the signer requested by thumbprint. Exported for the unit
- * tests; the KEM advertisement path no longer uses it, and admits
- * retained signers only when jose_jws_sig can actually sign with
- * them (see classify_retained_signer in pqc.c). */
+/* True for JWKs permitted to sign. find_jws() uses it for the
+ * signer requested by thumbprint, and the KEM advertisement path
+ * uses it in classify_retained_signer() (pqc.c): a retained key
+ * without the permission was never a signer and skips silently,
+ * while one with it is admitted only when jose_jws_sig can actually
+ * sign with the key. Exported for the unit tests. */
 int
 jwk_valid_for_signing(const json_t* jwk)
 {
@@ -724,9 +725,11 @@ payload_lacks_deriving_keys(const struct tang_keys_info* tki)
  * hybrid client always fetches /adv-kem/<kem_kid> before /rec-kem,
  * and that advertisement reads strictly, so a hybrid binding cannot
  * unlock until a usable signer is restored. The healing trigger
- * cannot repair this state (it only regenerates deriving keys), so
- * without this tolerance recovery would stay down until the store
- * is fixed by hand. */
+ * cannot repair this state: its condition looks at deriving keys
+ * alone, so it never fires while they are healthy -- even though
+ * the regeneration would include a signer -- and without this
+ * tolerance recovery would stay down until the store is fixed by
+ * hand. */
 static int
 keys_satisfy_read_mode(const struct tang_keys_info* tki,
                        keys_read_mode mode)

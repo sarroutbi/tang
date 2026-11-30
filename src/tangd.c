@@ -145,9 +145,11 @@ rec(http_method_t method, const char *path, const char *body,
      */
     /* Recovery never signs: read the store in the recovery mode, so
      * a store whose signers are all unusable (e.g. a public-only
-     * signer restored from a backup) keeps serving unlocking, while
-     * /adv and /version keep answering 500 as the broken-store
-     * signal. */
+     * signer restored from a backup) keeps serving classical
+     * unlocking, while /adv and /version keep answering 500 as the
+     * broken-store signal. Hybrid bindings cannot unlock in that
+     * state: the hybrid client fetches /adv-kem/<kem_kid>, which
+     * reads strictly, before /rec-kem. */
     tki = read_keys_for_recovery(jwkdir);
     if (!tki || tki->m_keys_count == 0) {
         return http_reply(HTTP_STATUS_INTERNAL_SERVER_ERROR, NULL);

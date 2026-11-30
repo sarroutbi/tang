@@ -658,11 +658,15 @@ store_lacks_deriving_keys(const struct tang_keys_info* tki)
  * requested thumbprint against every key in the store, active or
  * rotated, and validates it with the endpoint's own predicate; it
  * never signs anything. A store without a usable signer therefore
- * still serves unlocking for every existing client, so an operator
- * restoring a broken signer from a backup cannot take recovery
- * down. The healing trigger cannot repair this state (it only
- * regenerates deriving keys), so without this tolerance recovery
- * would stay down until the store is fixed by hand. */
+ * still serves classical unlocking for every existing client, so an
+ * operator restoring a broken signer from a backup cannot take
+ * classical recovery down. Hybrid recovery is the exception: a
+ * hybrid client always fetches /adv-kem/<kem_kid> before /rec-kem,
+ * and that advertisement reads strictly, so a hybrid binding cannot
+ * unlock until a usable signer is restored. The healing trigger
+ * cannot repair this state (it only regenerates deriving keys), so
+ * without this tolerance recovery would stay down until the store
+ * is fixed by hand. */
 static int
 keys_satisfy_read_mode(const struct tang_keys_info* tki,
                        keys_read_mode mode)

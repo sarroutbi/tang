@@ -24,9 +24,12 @@
 # one) next to a signer that cannot sign: "d" removed, key_ops kept,
 # the shape a restored backup can leave behind. The strict read
 # fails, so /adv and /version answer 500 as the broken-store signal,
-# while /rec and /rec-kem keep serving: recovery never needs a
-# signer, so an operator restoring a broken signer cannot take
-# unlocking down for existing clients.
+# while /rec and /rec-kem themselves keep serving: recovery never
+# needs a signer, so an operator restoring a broken signer cannot
+# take classical unlocking down for existing clients. Hybrid
+# bindings are the exception: the client fetches
+# /adv-kem/<kem_kid>, which reads strictly, before /rec-kem, so a
+# hybrid binding cannot unlock until a usable signer is restored.
 rec_startup
 
 # Break the active signer: remove the private material, keep
@@ -37,9 +40,11 @@ mv "$TMP/db/sig.pubonly.jwk" "$TMP/db/sig.jwk"
 chmod 0440 "$TMP/db/sig.jwk"
 
 # An ML-KEM key, so /rec-kem is exercised with a broken signer too.
+kem_kid=""
 if build_has_pqc && jose_supports_alg "ML-KEM-768"; then
     jose jwk gen -i '{"alg":"ML-KEM-768"}' -o "$TMP/db/kem.jwk"
     chmod 0440 "$TMP/db/kem.jwk"
+    kem_kid=$(jose jwk thp -i "$TMP/db/kem.jwk")
 fi
 
 # Start the server
@@ -68,6 +73,18 @@ full_resp=`curl -sf -X POST \
 test=`printf '%s' "$full_resp" | jose fmt -j- -Od tang_pub -o-`
 [ "$good" = "$test" ]
 
-# /rec-kem keeps serving with a broken signer as well (a no-op when
-# neither the build nor the runtime supports ML-KEM).
+# The hybrid client path, in the order a real client drives it: it
+# fetches /adv-kem/<kem_kid> before /rec-kem, and that fetch reads
+# the store strictly, so with no usable signer it answers 500 and
+# the hybrid unlock stops here. The limitation is the documented
+# one: hybrid recovery needs a usable signer, classical does not.
+if [ -n "${kem_kid}" ]; then
+    code=$(curl -s -o /dev/null -w "%{http_code}" \
+        "http://127.0.0.1:${PORT}/adv-kem/${kem_kid}")
+    [ "${code}" = "500" ]
+fi
+
+# /rec-kem itself keeps serving with a broken signer as well, when
+# reached directly rather than through the client path above (a
+# no-op when neither the build nor the runtime supports ML-KEM).
 rec_kem_test ""

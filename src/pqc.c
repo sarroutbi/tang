@@ -913,6 +913,15 @@ adv_kem_thp(http_method_t method, const char *path, const char *body,
     if (!pqc_is_available())
         return http_reply(HTTP_STATUS_NOT_FOUND, NULL);
 
+    /* Deliberately strict, unlike the /rec-kem recovery it precedes:
+     * this advertisement must be signed, and a store without a
+     * usable signer has nothing to sign it with. A hybrid client
+     * always fetches it before /rec-kem, so a hybrid binding cannot
+     * unlock in that state -- hybrid recovery needs a usable signer,
+     * classical recovery does not. Serving it in recovery mode
+     * anyway, signed with whatever signers remain usable, would
+     * change what the signature on this fetch is for, and is left
+     * for its own discussion. */
     thumbprint = load_thp_keys(path, matches, jwkdir, KEYS_READ_STRICT,
                                &keys_info, &status);
     if (!thumbprint)
@@ -959,8 +968,11 @@ rec_kem(http_method_t method, const char *path, const char *body,
 
     /* Recovery never signs: like /rec, read the store in the
      * recovery mode, so a store whose signers are all unusable keeps
-     * serving unlocking while the advertisement endpoints keep
-     * answering 500. */
+     * serving this endpoint while the advertisement endpoints keep
+     * answering 500. A hybrid client cannot reach it in that state,
+     * though: it fetches /adv-kem/<kem_kid> first, which reads
+     * strictly, so hybrid recovery needs a usable signer where
+     * classical recovery does not. */
     thp = load_thp_keys(path, matches, jwkdir, KEYS_READ_RECOVERY,
                         &tki, &status);
     if (!thp)

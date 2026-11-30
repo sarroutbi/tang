@@ -1371,7 +1371,9 @@ test_read_keys_public_only_signer_ignored(void)
  * key, "d" removed and key_ops kept, next to a healthy deriving key
  * -- must still load for recovery while the strict read keeps
  * failing: an operator restoring a broken signer from a backup must
- * not take unlocking down for existing clients. */
+ * not take classical unlocking down for existing clients. A hybrid
+ * binding still cannot unlock in that state: the client fetches
+ * /adv-kem/<kem_kid>, which reads strictly, before /rec-kem. */
 static void
 test_read_keys_for_recovery_broken_signer(void)
 {

@@ -730,16 +730,31 @@ test_find_jws_kem_by_thp_skip_log_policy(void)
     ASSERT_WITH_MSG(strcmp(log, "") == 0,
                     "a healthy rotation wrote to stderr: %s", log);
 
-    /* Scenario 2: a retained key that is permitted to sign but cannot
-     * (pub-only: key_ops kept, private material deleted) is logged
-     * exactly once, with its thumbprint, and nothing else -- in
-     * particular no jose line -- reaches the log. */
+    /* Scenario 2: retained keys that are permitted to sign but
+     * cannot are each logged exactly once, with their thumbprints,
+     * and nothing else -- in particular no jose line -- reaches the
+     * log. Two shapes cover both halves: the pub-only ES512
+     * (key_ops kept, private material deleted), and a hidden ECMR
+     * key with key_ops deleted -- unrestricted, so it passes the
+     * sign permission check, but no signature algorithm can be
+     * inferred for ECMR. That inference failure is the one that
+     * makes jose's probe complain (JOSE_CFG_ERR_ALG_NOINFER): with
+     * the probe running under a NULL cfg, jose's default error
+     * handler would add its own line here, so this pins the quiet
+     * error callback. */
     json_auto_t *pub_only = json_pack("{s:s}", "alg", "ES512");
     ASSERT(pub_only && jose_jwk_gen(NULL, pub_only));
     json_object_del(pub_only, "d");
     __attribute__((cleanup(str_cleanup))) char *pub_only_thp =
         dump_hidden_jwk_to_dir(pub_only, tmpdir);
     ASSERT(pub_only_thp);
+
+    json_auto_t *rogue_ecmr = json_pack("{s:s}", "alg", "ECMR");
+    ASSERT(rogue_ecmr && jose_jwk_gen(NULL, rogue_ecmr));
+    json_object_del(rogue_ecmr, "key_ops");
+    __attribute__((cleanup(str_cleanup))) char *rogue_ecmr_thp =
+        dump_hidden_jwk_to_dir(rogue_ecmr, tmpdir);
+    ASSERT(rogue_ecmr_thp);
 
     __attribute__((cleanup(cleanup_tang_keys_info)))
         struct tang_keys_info *updated = read_keys(tmpdir);
@@ -754,12 +769,26 @@ test_find_jws_kem_by_thp_skip_log_policy(void)
     ASSERT_WITH_MSG(signed_keys,
                     "an unusable retained key took down /adv-kem");
 
-    char expected[MAX_BUF_LEN];
-    ASSERT(snprintf(expected, sizeof(expected),
+    /* The two skip lines can arrive in either order: the rotated
+     * array follows the directory order of the hidden files. */
+    char line_pubonly[MAX_BUF_LEN];
+    char line_ecmr[MAX_BUF_LEN];
+    ASSERT(snprintf(line_pubonly, sizeof(line_pubonly),
                     "Skipping retained key %s: it cannot produce a "
                     "signature, keeping /adv-kem available\n",
-                    pub_only_thp) < (int)sizeof(expected));
-    ASSERT_WITH_MSG(strcmp(skip_log, expected) == 0,
+                    pub_only_thp) < (int)sizeof(line_pubonly));
+    ASSERT(snprintf(line_ecmr, sizeof(line_ecmr),
+                    "Skipping retained key %s: it cannot produce a "
+                    "signature, keeping /adv-kem available\n",
+                    rogue_ecmr_thp) < (int)sizeof(line_ecmr));
+    char expected[MAX_BUF_LEN];
+    char swapped[MAX_BUF_LEN];
+    ASSERT(snprintf(expected, sizeof(expected), "%s%s",
+                    line_pubonly, line_ecmr) < (int)sizeof(expected));
+    ASSERT(snprintf(swapped, sizeof(swapped), "%s%s",
+                    line_ecmr, line_pubonly) < (int)sizeof(swapped));
+    ASSERT_WITH_MSG(strcmp(skip_log, expected) == 0
+                    || strcmp(skip_log, swapped) == 0,
                     "unexpected skip log (expected: %s): %s",
                     expected, skip_log);
 

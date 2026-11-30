@@ -20,6 +20,7 @@
 #pragma once
 
 #include <jansson.h>
+#include <jose/cfg.h>
 #include <stddef.h>
 
 struct tang_keys_info {
@@ -57,10 +58,10 @@ void cleanup_tang_keys_info(struct tang_keys_info**);
 void free_tang_keys_info(struct tang_keys_info*);
 struct tang_keys_info* read_keys(const char* /* jwkdir */);
 struct tang_keys_info* read_keys_for_recovery(const char* /* jwkdir */);
+jose_cfg_t* quiet_jose_cfg(void);
 json_t* jwk_sign(const json_t* /* to_sign */, const json_t* /* sig_keys */);
 json_t* find_jws(struct tang_keys_info* /* tki */, const char* /* thp */);
 json_t* find_jwk(struct tang_keys_info* /* tki */, const char* /* thp */);
-int jwk_valid_for_kem_exchange(const json_t* /* jwk */);
 int jwk_valid_for_signing(const json_t* /* jwk */);
 int jwk_can_produce_signature(const json_t* /* jwk */);
 int jwk_valid_for_ecmr_recovery(const json_t* /* jwk */);

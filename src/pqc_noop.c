@@ -17,12 +17,29 @@
  * along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 
+#include <jose/jwk.h>
+
 #include "pqc.h"
 
 int
 pqc_is_available(void)
 {
     return 0;
+}
+
+/* No ML-KEM API in this build (the configure-time probe failed), so
+ * the private member cannot be validated against the public one: the
+ * structural check alone decides. Every KEM endpoint answers 404 and
+ * /version reports no hybrid recovery, so nothing can bind to what
+ * this admits. */
+int
+jwk_valid_for_kem_exchange(const json_t* jwk)
+{
+    if (!jwk) {
+        return 0;
+    }
+    return jwk_has_complete_kem_material(jwk)
+        && jose_jwk_prm(NULL, jwk, true, "deriveKey");
 }
 
 int

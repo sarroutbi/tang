@@ -158,6 +158,21 @@ adv_kem_test () {
         "http://127.0.0.1:${PORT}${prefix}/adv-kem/${pubonly_kid}")
     [ "$code" = "404" ]
 
+    # A KEM key whose private member does not match its public one
+    # (here: swapped from another ML-KEM key) must not be advertised
+    # either, for the same reason: encapsulation would succeed and
+    # every decapsulation could only fail.
+    jose jwk gen -i '{"alg":"ML-KEM-768"}' -o $TMP/db/kem-a.jwk
+    jose jwk gen -i '{"alg":"ML-KEM-768"}' -o $TMP/db/kem-b.jwk
+    swapped_priv=$(jose fmt -j $TMP/db/kem-b.jwk -Og priv -u-)
+    jose fmt -j $TMP/db/kem-a.jwk -q "$swapped_priv" -s priv -U \
+        -o $TMP/db/kem-swapped.jwk
+    rm -f $TMP/db/kem-a.jwk $TMP/db/kem-b.jwk
+    swapped_kid=$(jose jwk thp -i $TMP/db/kem-swapped.jwk)
+    code=$(curl -sg -o /dev/null -w "%{http_code}" \
+        "http://127.0.0.1:${PORT}${prefix}/adv-kem/${swapped_kid}")
+    [ "$code" = "404" ]
+
     # A retained key that cannot sign must not take /adv-kem down:
     # jose_jws_sig is all-or-nothing over the signer array, so a hidden
     # unrestricted AKP key or a hidden pub-only signer would turn every

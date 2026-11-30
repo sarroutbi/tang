@@ -118,6 +118,70 @@ wipe_jwk_secret(json_t *jwk)
     }
 }
 
+/* True when the KEM key's private member works against its public
+ * one, probed by the same encapsulation/decapsulation round trip
+ * /rec-kem performs: jose refuses the decapsulation -- "JWK 'pub'
+ * does not match the private key" -- for a "priv" swapped from
+ * another key, truncated or simply corrupt, and the shared secrets
+ * are compared on top. Without this probe the material check is a
+ * string-length check: such a key would be advertised, a client
+ * would bind to it -- encapsulation only needs pub -- and every
+ * recovery could only fail with 400 at decapsulation time. The
+ * probe runs under the quiet jose configuration from keys.c, so a
+ * rejected key adds no jose line to the log. */
+static int
+jwk_kem_public_matches_private(const json_t *jwk)
+{
+    jose_cfg_auto_t *cfg = quiet_jose_cfg();
+    if (!cfg) {
+        return 0;
+    }
+
+    json_auto_t *encapsulated = jose_jwk_kem_enc(cfg, jwk);
+    if (!encapsulated) {
+        return 0;
+    }
+
+    json_t *ct = json_object_get(encapsulated, "ct");
+    json_auto_t *decapsulated = jose_jwk_kem_dec(cfg, jwk, ct);
+    json_t *enc_secret = json_object_get(encapsulated, "ss");
+    int matches = decapsulated && enc_secret
+        && json_equal(decapsulated, enc_secret);
+
+    /* The shared secrets are ephemeral and protect nothing, but
+     * jose's own guidance is to cleanse them before release. */
+    wipe_jwk_secret(decapsulated);
+    wipe_jwk_secret(enc_secret);
+    return matches;
+}
+
+/* /rec-kem recovers with jose_jwk_prm(..., req = true) and the private
+ * part of the key, so a KEM key must pass that same predicate and
+ * carry complete key material to be advertised. An unrestricted JWK
+ * (no use/key_ops) is permitted for every operation when req = false
+ * but refused when req = true, and a public-only key can be
+ * encapsulated against but never decapsulated: advertising either
+ * would let clients bind to a key whose recovery can only ever fail
+ * with 403. When the runtime cannot run ML-KEM at all there is
+ * nothing to validate the pair with, so the structural check alone
+ * decides -- like the noop build -- and every KEM endpoint stays
+ * hidden behind pqc_is_available() anyway. */
+int
+jwk_valid_for_kem_exchange(const json_t *jwk)
+{
+    if (!jwk) {
+        return 0;
+    }
+    if (!jwk_has_complete_kem_material(jwk)
+            || !jose_jwk_prm(NULL, jwk, true, "deriveKey")) {
+        return 0;
+    }
+    if (!pqc_is_available()) {
+        return 1;
+    }
+    return jwk_kem_public_matches_private(jwk);
+}
+
 static json_t *
 jwe_from_compact(const char *compact)
 {

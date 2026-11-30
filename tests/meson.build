@@ -11,10 +11,21 @@ test_keys_c = configure_file(
   configuration: test_data
 )
 
+# test-keys compiles keys.c directly, and the KEM exchange predicate
+# now lives in the pqc layer: link the build's pqc flavor (and the
+# http_reply it pulls in) so the key-store tests exercise the same
+# predicate the daemon does.
+test_keys_deps = [jose, http_parser]
+if has_pqc
+  test_keys_deps += libcrypto
+endif
+
 test_keys = executable('test-keys',
   test_keys_c,
   'test-util.c',
-  dependencies: [jose],
+  pqc_source,
+  http_source,
+  dependencies: test_keys_deps,
   include_directories: incdir
 )
 

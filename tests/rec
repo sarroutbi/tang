@@ -162,6 +162,23 @@ rec_error_cases () {
         --data-binary @$TMP/exc.pub.jwk \
         "http://127.0.0.1:$PORT/${1}rec/${emptyd_kid}")
     [ "$code" = "403" ]
+
+    # An ECMR key with a corrupt private member (here: truncated)
+    # must be refused with 403 as well: the exchange could only fail
+    # with it, with a 400 for the client and jose's error in the
+    # server log.
+    jose jwk gen -i '{"alg":"ECMR"}' -o $TMP/db/corrupt-exc-src.jwk
+    corrupt_d=$(jose fmt -j $TMP/db/corrupt-exc-src.jwk -Og d -u- \
+        | cut -c1-16)
+    jose fmt -j $TMP/db/corrupt-exc-src.jwk -q "$corrupt_d" -s d -U \
+        -o $TMP/db/corrupt-exc.jwk
+    rm -f $TMP/db/corrupt-exc-src.jwk
+    corrupt_kid=$(jose jwk thp -i $TMP/db/corrupt-exc.jwk)
+    code=$(curl -s -o /dev/null -w "%{http_code}" -X POST \
+        -H "Content-Type: application/jwk+json" \
+        --data-binary @$TMP/exc.pub.jwk \
+        "http://127.0.0.1:$PORT/${1}rec/${corrupt_kid}")
+    [ "$code" = "403" ]
 }
 
 rec_kem_test () {
@@ -308,6 +325,22 @@ EOF
     code=$(curl -s -o /dev/null -w "%{http_code}" -X POST \
         -d "$req_body" \
         "http://127.0.0.1:$PORT/${prefix}rec-kem/${pubonly_kid}")
+    [ "$code" = "403" ]
+
+    # A KEM key whose private member does not match its public one
+    # (here: swapped from another ML-KEM key) must be refused the
+    # same way: jose would only refuse it at decapsulation time,
+    # with the error in the server log and a 400 for the client.
+    jose jwk gen -i '{"alg":"ML-KEM-768"}' -o $TMP/db/kem-a.jwk
+    jose jwk gen -i '{"alg":"ML-KEM-768"}' -o $TMP/db/kem-b.jwk
+    swapped_priv=$(jose fmt -j $TMP/db/kem-b.jwk -Og priv -u-)
+    jose fmt -j $TMP/db/kem-a.jwk -q "$swapped_priv" -s priv -U \
+        -o $TMP/db/kem-swapped.jwk
+    rm -f $TMP/db/kem-a.jwk $TMP/db/kem-b.jwk
+    swapped_kid=$(jose jwk thp -i $TMP/db/kem-swapped.jwk)
+    code=$(curl -s -o /dev/null -w "%{http_code}" -X POST \
+        -d "$req_body" \
+        "http://127.0.0.1:$PORT/${prefix}rec-kem/${swapped_kid}")
     [ "$code" = "403" ]
 
     # Wrong ek_digest must be rejected

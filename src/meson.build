@@ -8,6 +8,11 @@ pqc_noop_sources = files('pqc_noop.c')
 
 pqc_source = has_pqc ? pqc_sources : pqc_noop_sources
 
+# http.c on its own: the KEM exchange predicate lives in the pqc
+# layer, so test-keys (which compiles keys.c directly) links the pqc
+# flavor and its http_reply dependency.
+http_source = files('http.c')
+
 tangd_deps = [jose, http_parser]
 if has_pqc
   tangd_deps += libcrypto

@@ -2606,6 +2606,61 @@ test_kem_handlers_runtime_unavailable(void)
     restore_real_probe();
 }
 
+/* The material check is no longer a string-length check: a "priv"
+ * swapped from another ML-KEM key, truncated or simply corrupt still
+ * carries bytes, but no client could ever recover with it -- jose
+ * refuses the key at decapsulation time ("JWK 'pub' does not match
+ * the private key"). Admission runs the same round trip, so such a
+ * key is neither advertised nor reachable through /rec-kem. */
+static void
+test_jwk_valid_for_kem_exchange_rejects_mismatched_privates(void)
+{
+    json_auto_t *healthy = json_pack("{s:s}", "alg", "ML-KEM-768");
+    json_auto_t *other = json_pack("{s:s}", "alg", "ML-KEM-768");
+    if (!jose_jwk_gen(NULL, healthy) || !jose_jwk_gen(NULL, other)) {
+        fprintf(stderr, "No ML-KEM support, skipping mismatched "
+                        "privates test\n");
+        return;
+    }
+    ASSERT_WITH_MSG(jwk_valid_for_kem_exchange(healthy),
+                    "a generated key must pass its own round trip");
+
+    /* Swap the private members: both keys now carry a priv that does
+     * not match their pub. */
+    json_t *healthy_priv = json_incref(json_object_get(healthy, "priv"));
+    json_t *other_priv = json_incref(json_object_get(other, "priv"));
+    ASSERT(healthy_priv && other_priv);
+    ASSERT(json_object_set(healthy, "priv", other_priv) == 0);
+    ASSERT(json_object_set(other, "priv", healthy_priv) == 0);
+    json_decref(healthy_priv);
+    json_decref(other_priv);
+
+    ASSERT_WITH_MSG(!jwk_valid_for_kem_exchange(healthy),
+                    "a priv swapped from another key must fail "
+                    "admission");
+    ASSERT_WITH_MSG(!jwk_valid_for_kem_exchange(other),
+                    "a priv swapped from another key must fail "
+                    "admission");
+
+    /* A truncated private member is equally unusable. */
+    json_auto_t *truncated = json_pack("{s:s}", "alg", "ML-KEM-768");
+    ASSERT(truncated && jose_jwk_gen(NULL, truncated));
+    ASSERT(json_string_set(json_object_get(truncated, "priv"), "AAAA") == 0);
+    ASSERT_WITH_MSG(!jwk_valid_for_kem_exchange(truncated),
+                    "a truncated priv must fail admission");
+
+    /* When the runtime cannot run ML-KEM at all there is nothing to
+     * validate the pair with: the predicate falls back to the
+     * structural check, like the noop build, and every KEM endpoint
+     * stays hidden behind pqc_is_available() in that state anyway. */
+    inject_fake_probe();
+    fake_probe_result = 0;
+    ASSERT_WITH_MSG(jwk_valid_for_kem_exchange(truncated),
+                    "the structural fallback must admit what it cannot "
+                    "probe when ML-KEM is runtime-unavailable");
+    restore_real_probe();
+}
+
 static void
 run_tests(void)
 {
@@ -2635,6 +2690,7 @@ run_tests(void)
     test_find_jws_kem_by_thp_skip_log_policy();
     test_find_jws_kem_by_thp_rejects_non_kem();
     test_find_jws_kem_by_thp_rejects_unsupported_alg();
+    test_jwk_valid_for_kem_exchange_rejects_mismatched_privates();
 
     test_validate_request_protected();
     test_validate_request_protected_ecmr_key_types();

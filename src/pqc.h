@@ -30,7 +30,27 @@
 #define DIR_REQUEST    "clevis-to-tang"
 #define DIR_RESPONSE   "tang-to-clevis"
 
+/* Structural AKP key-material check, in a self-contained inline like
+ * is_valid_kem_alg() so the key store (keys.c), the implementation
+ * (pqc.c) and the noop build (pqc_noop.c) share it without layering
+ * dependencies: complete public and private members, checked without
+ * touching the ML-KEM API, which not every jose declares. */
+static inline int
+jwk_has_complete_kem_material(const json_t* jwk)
+{
+    const json_t* pub = json_object_get(jwk, "pub");
+    const json_t* priv = json_object_get(jwk, "priv");
+    return json_is_string(pub) && json_string_length(pub) > 0
+        && json_is_string(priv) && json_string_length(priv) > 0;
+}
+
 int pqc_is_available(void);
+
+/* True for an AKP key that may be advertised as a KEM exchange key:
+ * complete key material and the deriveKey permission (req = true),
+ * plus -- in the PQC build, when the runtime can run ML-KEM -- a
+ * private member that works against the public one. */
+int jwk_valid_for_kem_exchange(const json_t* /* jwk */);
 
 int adv_kem(http_method_t method, const char *path, const char *body,
             regmatch_t matches[], void *misc);

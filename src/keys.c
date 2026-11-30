@@ -32,6 +32,7 @@
 
 #include "keys.h"
 #include "kem_alg.h"
+#include "pqc.h"
 
 #ifndef PATH_MAX
 #define PATH_MAX 4096
@@ -231,6 +232,21 @@ quiet_jose_error(void *misc, const char *file, int line, uint64_t err,
 {
 }
 
+/* A jose configuration whose errors go nowhere: the probes below
+ * fail by design on every key they reject, and jose's default
+ * handler would print each failure to stderr. The callers decide
+ * what a failed probe means and log their own message when it
+ * matters. Shared with the KEM pair probe in pqc.c. */
+jose_cfg_t*
+quiet_jose_cfg(void)
+{
+    jose_cfg_t* cfg = jose_cfg();
+    if (cfg) {
+        jose_cfg_set_err_func(cfg, quiet_jose_error, NULL);
+    }
+    return cfg;
+}
+
 /* True when a signature can actually be produced with this key
  * alone, probed by signing a throwaway JWS: jose_jws_sig refuses
  * keys that are not permitted to sign, that carry no private
@@ -255,11 +271,10 @@ jwk_can_produce_signature(const json_t* jwk)
         return 0;
     }
 
-    jose_cfg_auto_t* cfg = jose_cfg();
+    jose_cfg_auto_t* cfg = quiet_jose_cfg();
     if (!cfg) {
         return 0;
     }
-    jose_cfg_set_err_func(cfg, quiet_jose_error, NULL);
     return jose_jws_sig(cfg, probe, NULL, signers);
 }
 
@@ -273,19 +288,47 @@ jwk_has_private_material(const json_t* jwk)
     return json_is_string(d) && json_string_length(d) > 0;
 }
 
+/* True when the ECMR key's private member works against its public
+ * ones, probed by exchanging the key with itself: jose refuses the
+ * exchange for a private member that does not correspond to the
+ * public ones, so a "d" swapped from another key, truncated or
+ * simply corrupt fails here. Without this probe the material checks
+ * are string-length checks: such a key would be advertised, a client
+ * would bind to it -- encapsulation only needs crv/x/y -- and every
+ * recovery could only fail, with jose refusing the key at exchange
+ * time and the store never repairing itself, since the predicate
+ * passed. */
+static int
+jwk_ecmr_public_matches_private(const json_t* jwk)
+{
+    if (!jwk) {
+        return 0;
+    }
+
+    jose_cfg_auto_t* cfg = quiet_jose_cfg();
+    if (!cfg) {
+        return 0;
+    }
+    json_auto_t* exchanged = jose_jwk_exc(cfg, jwk, jwk);
+    return exchanged != NULL;
+}
+
 /* True for the one shape of key ECMR recovery can be served with:
- * kty EC, alg ECMR, the deriveKey permission (req = true) and
- * non-empty private material. Advertising, the healing trigger and
- * both recovery endpoints (/rec and /rec-kem) share this predicate,
- * so a key is only advertised when recovery would accept it. Without
- * the alg and kty checks, a hand-edited key with its alg removed
- * would be advertised and bound to, and every later /rec-kem could
- * only fail with the protocol-mismatch message; without the material
- * check, a public-only ECMR key restored into the key directory
- * (e.g. the output of "jose jwk pub", which preserves key_ops) would
- * be admitted on key_ops alone -- clients would bind to it, since
+ * kty EC, alg ECMR, the deriveKey permission (req = true), non-empty
+ * private material and a private member that works against the
+ * public ones. Advertising, the healing trigger and both recovery
+ * endpoints (/rec and /rec-kem) share this predicate, so a key is
+ * only advertised when recovery would accept it. Without the alg and
+ * kty checks, a hand-edited key with its alg removed would be
+ * advertised and bound to, and every later /rec-kem could only fail
+ * with the protocol-mismatch message; without the material check, a
+ * public-only ECMR key restored into the key directory (e.g. the
+ * output of "jose jwk pub", which preserves key_ops) would be
+ * admitted on key_ops alone -- clients would bind to it, since
  * encapsulation only needs crv/x/y, and every later recovery could
- * only fail with 403. */
+ * only fail with 403; and without the pairwise probe below, a
+ * corrupt private member would pass the material check and leave a
+ * store that never repairs itself. */
 int
 jwk_valid_for_ecmr_recovery(const json_t* jwk)
 {
@@ -304,7 +347,8 @@ jwk_valid_for_ecmr_recovery(const json_t* jwk)
     }
 
     return jwk_has_private_material(jwk)
-        && jose_jwk_prm(NULL, jwk, true, "deriveKey");
+        && jose_jwk_prm(NULL, jwk, true, "deriveKey")
+        && jwk_ecmr_public_matches_private(jwk);
 }
 
 /* True for a JWK explicitly permitted to sign or to verify (req =
@@ -326,40 +370,6 @@ jwk_has_sign_or_verify_permission(const json_t* jwk)
     }
     return jose_jwk_prm(NULL, jwk, true, "sign")
         || jose_jwk_prm(NULL, jwk, true, "verify");
-}
-
-/* A KEM exchange key is only usable for recovery when it carries
- * complete key material: encapsulation needs the public part, and
- * decapsulation needs the private part. jose_jwk_prm() only inspects
- * use/key_ops, so without this check a public-only AKP key restored
- * into the key directory (e.g. the output of "jose jwk pub") would be
- * advertised: clients would bind to it, since encapsulation only
- * needs the public part, and every later recovery could only fail. */
-static int
-jwk_has_complete_kem_material(const json_t* jwk)
-{
-    const json_t* pub = json_object_get(jwk, "pub");
-    const json_t* priv = json_object_get(jwk, "priv");
-    return json_is_string(pub) && json_string_length(pub) > 0
-        && json_is_string(priv) && json_string_length(priv) > 0;
-}
-
-/* /rec-kem recovers with jose_jwk_prm(..., req = true) and the private
- * part of the key, so a KEM key must pass that same predicate and
- * carry complete key material to be advertised. An unrestricted JWK
- * (no use/key_ops) is permitted for every operation when req = false
- * but refused when req = true, and a public-only key can be
- * encapsulated against but never decapsulated: advertising either
- * would let clients bind to a key whose recovery can only ever fail
- * with 403. */
-int
-jwk_valid_for_kem_exchange(const json_t* jwk)
-{
-    if (!jwk) {
-        return 0;
-    }
-    return jwk_has_complete_kem_material(jwk)
-        && jose_jwk_prm(NULL, jwk, true, "deriveKey");
 }
 
 static void

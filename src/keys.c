@@ -667,6 +667,29 @@ store_lacks_deriving_keys(const struct tang_keys_info* tki)
     return 1;
 }
 
+/* True when the advertised payload holds no deriving key. The
+ * healing trigger above counts rotated keys too, so a rotated store
+ * whose active deriving keys are all broken -- alg removed, private
+ * material stripped, or the file deleted or truncated, which
+ * load_keys skips -- stays quiet instead of healing. Publishing that
+ * payload would advertise no exchange key at all: every new
+ * binding, classic and hybrid alike, would fail client side while
+ * the server looks healthy. The strict read answers 500 instead,
+ * the broken-store signal, and the recovery read keeps serving the
+ * rotated key. */
+static int
+payload_lacks_deriving_keys(const struct tang_keys_info* tki)
+{
+    size_t idx;
+    json_t* jwk;
+    json_array_foreach(tki->m_payload, idx, jwk) {
+        if (jwk_valid_for_ecmr_recovery(jwk)) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
 /* What each read mode requires of a partitioned key set, beyond the
  * store being loadable at all.
  *
@@ -675,6 +698,11 @@ store_lacks_deriving_keys(const struct tang_keys_info* tki)
  * public-only key restored from a backup, which passes the
  * permission checks but can never sign -- must answer 500 there,
  * the broken-store signal, not serve a half-healthy advertisement.
+ * The same goes for a store whose advertised payload holds no
+ * deriving key: a rotated store can get there with the trigger
+ * staying quiet (see payload_lacks_deriving_keys()), and the
+ * advertisement it would serve carries no exchange key any client
+ * could bind to.
  *
  * The recovery read backs /rec and /rec-kem: recovery resolves the
  * requested thumbprint against every key in the store, active or
@@ -700,7 +728,7 @@ keys_satisfy_read_mode(const struct tang_keys_info* tki,
         return 1;
     }
     return json_array_size(tki->m_sign) > 0
-        && json_array_size(tki->m_payload) > 0;
+        && !payload_lacks_deriving_keys(tki);
 }
 
 static struct tang_keys_info*

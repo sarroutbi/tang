@@ -1543,7 +1543,8 @@ test_read_keys_for_recovery_rotated_deriving_key(void)
     __attribute__((cleanup(cleanup_tang_keys_info))) struct tang_keys_info* strict =
         read_keys(newdir);
     ASSERT_WITH_MSG(strict == NULL,
-                    "the strict read must keep failing without a usable signer");
+                    "the strict read must keep failing: no usable signer, "
+                    "and no advertised deriving key");
 
     __attribute__((cleanup(cleanup_tang_keys_info))) struct tang_keys_info* tki =
         read_keys_for_recovery(newdir);
@@ -1554,6 +1555,73 @@ test_read_keys_for_recovery_rotated_deriving_key(void)
      * deriving key is still resolvable and recoverable. */
     ASSERT(json_array_size(tki->m_payload) == 0);
     ASSERT(json_array_size(tki->m_sign) == 0);
+    json_t* jwk = find_jwk(tki, exc_thp);
+    ASSERT_WITH_MSG(jwk && jwk_valid_for_ecmr_recovery(jwk),
+                    "the rotated deriving key must stay recoverable");
+
+    remove_tempdir(newdir);
+    umask(old_umask);
+}
+
+/* A rotated store whose active deriving key broke -- here alg
+ * removed; a deleted or truncated file takes the same path, since
+ * load_keys skips what does not parse. The healing trigger counts
+ * the rotated key, so nothing regenerates, and the strict read must
+ * fail: the advertisement would hold no exchange key at all, and
+ * every new binding, classic and hybrid alike, would fail client
+ * side while the server looks healthy. The strict endpoints answer
+ * 500 instead, the broken-store signal, and the recovery read keeps
+ * serving the rotated key. */
+static void
+test_read_keys_rotated_store_broken_active_deriving_key(void)
+{
+    mode_t old_umask = umask(0022);
+    __attribute__((cleanup(cleanup_str))) char* newdir = create_tempdir();
+    ASSERT(newdir);
+
+    json_auto_t* sig = jwk_generate("ES512");
+    ASSERT(sig);
+    char sig_path[PATH_MAX];
+    snprintf(sig_path, PATH_MAX, "%s/sig.jwk", newdir);
+    ASSERT(json_dump_file(sig, sig_path, 0) == 0);
+
+    /* The deriving key a rotation leaves behind: healthy, hidden. */
+    json_auto_t* exc = jwk_generate("ECMR");
+    ASSERT(exc);
+    __attribute__((cleanup(cleanup_str))) char* exc_thp =
+        jwk_thumbprint(exc, "S256");
+    ASSERT(exc_thp);
+    char exc_path[PATH_MAX];
+    snprintf(exc_path, PATH_MAX, "%s/.%s.jwk", newdir, exc_thp);
+    ASSERT(json_dump_file(exc, exc_path, 0) == 0);
+
+    /* The active deriving key, broken the way a restored backup or a
+     * truncated file can leave it. */
+    json_auto_t* noalg = jwk_generate("ECMR");
+    ASSERT(noalg);
+    json_object_del(noalg, "alg");
+    __attribute__((cleanup(cleanup_str))) char* noalg_thp =
+        jwk_thumbprint(noalg, "S256");
+    ASSERT(noalg_thp);
+    char noalg_path[PATH_MAX];
+    snprintf(noalg_path, PATH_MAX, "%s/%s.jwk", newdir, noalg_thp);
+    ASSERT(json_dump_file(noalg, noalg_path, 0) == 0);
+
+    __attribute__((cleanup(cleanup_tang_keys_info))) struct tang_keys_info* strict =
+        read_keys(newdir);
+    ASSERT_WITH_MSG(strict == NULL,
+                    "an advertisement without an exchange key must fail "
+                    "the strict read");
+
+    __attribute__((cleanup(cleanup_tang_keys_info))) struct tang_keys_info* tki =
+        read_keys_for_recovery(newdir);
+    ASSERT_WITH_MSG(tki, "recovery must keep serving the rotated key");
+
+    /* Nothing healed: the signer and the broken key are still the
+     * only active keys. */
+    ASSERT_WITH_MSG(tki->m_keys_count == 2,
+                    "the healing trigger must stay quiet on a rotated "
+                    "store (%zu active keys)", tki->m_keys_count);
     json_t* jwk = find_jwk(tki, exc_thp);
     ASSERT_WITH_MSG(jwk && jwk_valid_for_ecmr_recovery(jwk),
                     "the rotated deriving key must stay recoverable");
@@ -1607,6 +1675,7 @@ run_tests(void)
     test_read_keys_public_only_signer_ignored();
     test_read_keys_for_recovery_broken_signer();
     test_read_keys_for_recovery_rotated_deriving_key();
+    test_read_keys_rotated_store_broken_active_deriving_key();
     test_read_keys_alg_removed_exc_not_advertised();
     test_read_keys_alg_removed_exc_heals();
     test_read_keys_signer_looking_exc_not_advertised();

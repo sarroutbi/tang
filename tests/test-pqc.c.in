@@ -22,6 +22,7 @@
 
 #include <stdarg.h>
 #include <unistd.h>
+#include <sys/time.h>
 
 /* Stub http_reply: returns the status code without writing to stdout. */
 int
@@ -95,6 +96,18 @@ static char *
 dump_hidden_jwk_to_dir(json_t *jwk, const char *dir)
 {
     return dump_jwk_to_dir_as(jwk, dir, 1);
+}
+
+/* Sets the modification time of a hidden key file: the only
+ * generation record the key store keeps (see load_keys). */
+static void
+set_hidden_jwk_mtime(const char *dir, const char *thp, time_t mtime)
+{
+    char path[PATH_MAX];
+    ASSERT(snprintf(path, PATH_MAX, "%s/.%s.jwk", dir, thp)
+           < (int)sizeof(path));
+    struct timeval tv[2] = {{mtime, 0}, {mtime, 0}};
+    ASSERT_WITH_MSG(utimes(path, tv) == 0, "path = %s", path);
 }
 
 /* Redirects stderr into "<tmpdir>/capture.log", so tests can assert
@@ -569,6 +582,105 @@ test_find_jws_kem_by_thp_rotated_signer(void)
     ASSERT(jose_jws_ver(NULL, signed_keys, NULL, current_pub, 1));
     ASSERT_WITH_MSG(jose_jws_ver(NULL, signed_keys, NULL, rotated_pub, 1),
                     "rotated signer does not verify the KEM advertisement");
+
+    remove_tempdir(tmpdir);
+}
+
+/* The retained signer set is capped at the most recent generations:
+ * every rotation adds a signer, and the endpoint is fetched through
+ * public thumbprints, so an unbounded set would grow both the CPU
+ * and the response size without bound with the rotation count. The
+ * cap keeps the newest generations -- the ones a binding is most
+ * likely to come from -- and drops the oldest, whose keys stay on
+ * disk and recoverable; they only lose this fetch's signature. */
+static void
+test_find_jws_kem_by_thp_signer_cap(void)
+{
+    __attribute__((cleanup(str_cleanup))) char *tmpdir = create_tempdir();
+    ASSERT(tmpdir);
+
+    /* The active set: one signer, one deriving key, one KEM key to
+     * pin the fetch with. */
+    json_auto_t *sig = json_pack("{s:s}", "alg", "ES512");
+    json_auto_t *exc = json_pack("{s:s}", "alg", "ECMR");
+    json_auto_t *kem = json_pack("{s:s}", "alg", "ML-KEM-768");
+    if (!sig || !jose_jwk_gen(NULL, sig) || !exc
+            || !jose_jwk_gen(NULL, exc) || !kem
+            || !jose_jwk_gen(NULL, kem)) {
+        fprintf(stderr, "No ML-KEM support, skipping signer cap test\n");
+        remove_tempdir(tmpdir);
+        return;
+    }
+    ASSERT(dump_jwk_to_dir(sig, tmpdir));
+    ASSERT(dump_jwk_to_dir(exc, tmpdir));
+    __attribute__((cleanup(str_cleanup))) char *kem_thp =
+        dump_jwk_to_dir(kem, tmpdir);
+    ASSERT(kem_thp);
+
+    /* More rotated signers than the cap admits, hidden with staggered
+     * modification times: generation 0 is the oldest, the last one
+     * the newest, and the directory order they are read in is
+     * arbitrary -- the cap must order by the times alone. */
+    enum { EXTRA_GENERATIONS = 8 };
+    size_t rotations = MAX_RETAINED_SIGNERS + EXTRA_GENERATIONS;
+    time_t base = time(NULL) - (time_t)(10 * rotations)
+        - EXTRA_GENERATIONS;
+
+    json_auto_t *oldest = NULL;
+    json_auto_t *newest = NULL;
+    for (size_t i = 0; i < rotations; i++) {
+        json_auto_t *rotated = json_pack("{s:s}", "alg", "ES512");
+        ASSERT(rotated && jose_jwk_gen(NULL, rotated));
+        __attribute__((cleanup(str_cleanup))) char *thp =
+            dump_hidden_jwk_to_dir(rotated, tmpdir);
+        ASSERT(thp);
+        set_hidden_jwk_mtime(tmpdir, thp,
+                             base + (time_t)(10 * i));
+        if (i == 0) {
+            oldest = json_incref(rotated);
+        }
+        if (i == rotations - 1) {
+            newest = json_incref(rotated);
+        }
+    }
+    ASSERT(oldest && newest);
+
+    __attribute__((cleanup(cleanup_tang_keys_info)))
+        struct tang_keys_info *tki = read_keys(tmpdir);
+    ASSERT(tki);
+    ASSERT_WITH_MSG(tki->m_has_pqc, "the KEM key was not advertised");
+    /* The modification times load parallel to the rotated keys. */
+    ASSERT_WITH_MSG(json_array_size(tki->m_rotated_keys)
+                    == json_array_size(tki->m_rotated_mtimes),
+                    "rotated keys: %zu, mtimes: %zu",
+                    json_array_size(tki->m_rotated_keys),
+                    json_array_size(tki->m_rotated_mtimes));
+
+    json_auto_t *signed_keys = find_jws_kem_by_thp(tki, kem_thp);
+    ASSERT(signed_keys);
+
+    /* Exactly the active signers plus the cap: no signature per
+     * accumulated rotation beyond it. */
+    json_t *signatures = json_object_get(signed_keys, "signatures");
+    ASSERT(signatures);
+    ASSERT_WITH_MSG(json_array_size(signatures)
+                    == json_array_size(tki->m_sign) + MAX_RETAINED_SIGNERS,
+                    "got %zu signatures, expected %zu active + cap of %d",
+                    json_array_size(signatures),
+                    json_array_size(tki->m_sign),
+                    MAX_RETAINED_SIGNERS);
+
+    /* The newest generation signs; the oldest, beyond the cap, does
+     * not. */
+    json_auto_t *newest_pub = json_deep_copy(newest);
+    json_auto_t *oldest_pub = json_deep_copy(oldest);
+    ASSERT(newest_pub && oldest_pub);
+    ASSERT(jose_jwk_pub(NULL, newest_pub));
+    ASSERT(jose_jwk_pub(NULL, oldest_pub));
+    ASSERT_WITH_MSG(jose_jws_ver(NULL, signed_keys, NULL, newest_pub, 1),
+                    "the newest retained signer was dropped by the cap");
+    ASSERT_WITH_MSG(!jose_jws_ver(NULL, signed_keys, NULL, oldest_pub, 1),
+                    "a signer beyond the cap still signs");
 
     remove_tempdir(tmpdir);
 }
@@ -2877,6 +2989,7 @@ run_tests(void)
     test_find_jws_kem_by_thp_null();
     test_find_jws_kem_by_thp_lookup();
     test_find_jws_kem_by_thp_rotated_signer();
+    test_find_jws_kem_by_thp_signer_cap();
     test_find_jws_kem_by_thp_unusable_retained_keys();
     test_find_jws_kem_by_thp_skip_log_policy();
     test_find_jws_kem_by_thp_rejects_non_kem();

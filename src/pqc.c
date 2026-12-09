@@ -19,6 +19,7 @@
 
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include <openssl/crypto.h>
 #include <jose/jose.h>
@@ -816,6 +817,36 @@ enum retained_signer_outcome {
     RETAINED_SIGNER_CANNOT_SIGN,
 };
 
+/* Maximum number of rotated signers co-signing one KEM advertisement.
+ * Every rotation adds one, and this endpoint is fetched through public
+ * thumbprints, so the set must not grow without bound: at roughly
+ * 0.5 ms of CPU and 280 bytes of response per signature, the cap keeps
+ * both constant while covering decades of yearly rotations. */
+#define MAX_RETAINED_SIGNERS 32
+
+/* A rotated key considered for the KEM advertisement signer set, with
+ * the file modification time that orders the generations: nothing
+ * else in the key store records which rotation hid which key. */
+struct retained_candidate {
+    json_t *jwk;
+    time_t mtime;
+};
+
+/* qsort comparator: the newest generation first. */
+static int
+retained_candidate_newer_first(const void *a, const void *b)
+{
+    const struct retained_candidate *ca = a;
+    const struct retained_candidate *cb = b;
+    if (ca->mtime > cb->mtime) {
+        return -1;
+    }
+    if (ca->mtime < cb->mtime) {
+        return 1;
+    }
+    return 0;
+}
+
 /* A retained (rotated) key may co-sign the KEM advertisement only
  * when it can produce a signature on its own: jose_jws_sig is
  * all-or-nothing over the key array, so one unusable retained key
@@ -901,13 +932,23 @@ find_jws_kem_by_thp(struct tang_keys_info *keys_info, const char *thumbprint)
     if (json_array_append(payload, key) < 0)
         return NULL;
 
-    /* Sign with every retained signer, current and rotated: a client
+    /* Sign with the retained signers, current and rotated: a client
      * that bound before a signing-key rotation froze the verify keys
      * that were active at binding time and verifies this fetch
      * against them, like /adv/<thp> (find_jws) re-adds the requested
      * signer for the classical advertisement. The URL pins the KEM
-     * key, not the old signer, so all retained signers must sign for
+     * key, not the old signer, so retained signers must sign for
      * those bindings to keep verifying across rotations.
+     *
+     * The retained set is capped at the most recent generations,
+     * because every rotation adds a signer to it and the thumbprints
+     * this endpoint is fetched with are public: unbounded, both the
+     * CPU and the response size would grow without bound with the
+     * rotation count, one signature per rotation, reachable
+     * unauthenticated. A binding older than MAX_RETAINED_SIGNERS
+     * rotations loses the signature on its fetch; nothing is pruned,
+     * so its recovery keys all remain, and the kem_kid pin below
+     * still binds the fetch to the pinned key.
      *
      * The signature is a binding-time trust mechanism: a client with
      * no stored advertisement has no authentic verify keys, and its
@@ -918,21 +959,49 @@ find_jws_kem_by_thp(struct tang_keys_info *keys_info, const char *thumbprint)
     json_auto_t *sign = json_deep_copy(keys_info->m_sign);
     if (!sign)
         return NULL;
-    size_t idx;
-    json_t *jwk;
-    json_array_foreach(keys_info->m_rotated_keys, idx, jwk) {
-        switch (classify_retained_signer(jwk)) {
+
+    /* Newest generation first, so the cap keeps the generations a
+     * binding is most likely to come from, and the classification
+     * (a signature probe per signer-looking key) stops as soon as
+     * the cap is full: the work per request is bounded, not just the
+     * response. */
+    size_t nrotated = json_array_size(keys_info->m_rotated_keys);
+    size_t nmtimes = json_array_size(keys_info->m_rotated_mtimes);
+    struct retained_candidate *candidates = NULL;
+    if (nrotated > 0) {
+        candidates = malloc(nrotated * sizeof(*candidates));
+        if (!candidates)
+            return NULL;
+        for (size_t i = 0; i < nrotated; i++) {
+            json_t *mtime = i < nmtimes
+                ? json_array_get(keys_info->m_rotated_mtimes, i) : NULL;
+            candidates[i].jwk = json_array_get(keys_info->m_rotated_keys, i);
+            candidates[i].mtime = (mtime && json_is_integer(mtime))
+                ? (time_t)json_integer_value(mtime) : 0;
+        }
+        qsort(candidates, nrotated, sizeof(*candidates),
+              retained_candidate_newer_first);
+    }
+
+    size_t admitted = 0;
+    for (size_t i = 0; i < nrotated && admitted < MAX_RETAINED_SIGNERS;
+         i++) {
+        switch (classify_retained_signer(candidates[i].jwk)) {
         case RETAINED_SIGNER_ADMITTED:
-            if (json_array_append(sign, jwk) < 0)
+            if (json_array_append(sign, candidates[i].jwk) < 0) {
+                free(candidates);
                 return NULL;
+            }
+            admitted++;
             break;
         case RETAINED_SIGNER_CANNOT_SIGN:
-            log_skipped_retained_signer(jwk);
+            log_skipped_retained_signer(candidates[i].jwk);
             break;
         case RETAINED_SIGNER_NEVER_WAS:
             break;
         }
     }
+    free(candidates);
 
     json_auto_t *signed_keys = jwk_sign(payload, sign);
     if (!signed_keys)

@@ -154,6 +154,7 @@ free_tang_keys_info(struct tang_keys_info* tki)
     }
 
     json_t* to_free[] = {tki->m_keys, tki->m_rotated_keys,
+                         tki->m_rotated_mtimes,
                          tki->m_payload,
                          tki->m_kem_payload,
                          tki->m_sign
@@ -189,11 +190,12 @@ new_tang_keys_info(void)
 
     tki->m_keys = json_array();
     tki->m_rotated_keys = json_array();
+    tki->m_rotated_mtimes = json_array();
     tki->m_payload = json_array();
     tki->m_kem_payload = json_array();
     tki->m_sign = json_array();
 
-    if (!tki->m_keys || !tki->m_rotated_keys ||
+    if (!tki->m_keys || !tki->m_rotated_keys || !tki->m_rotated_mtimes ||
         !tki->m_payload || !tki->m_kem_payload || !tki->m_sign) {
         free_tang_keys_info(tki);
         return NULL;
@@ -693,6 +695,26 @@ load_keys(const char* jwkdir)
             if (json_array_append(arr, json) == -1) {
                 fprintf(stderr, "Unable to append JSON (%s) to array; skipping\n", d->d_name);
                 continue;
+            }
+
+            /* The file modification time, the only record of which
+             * rotation hid which key, is kept parallel to
+             * m_rotated_keys: the KEM advertisement caps its retained
+             * signer set at the most recent generations with it. A
+             * stat failure reads as 0, the oldest possible
+             * generation, and an append failure drops the key again
+             * so the two arrays cannot drift apart. */
+            if (arr == tki->m_rotated_keys) {
+                struct stat st;
+                json_int_t mtime = (stat(filepath, &st) == 0)
+                    ? (json_int_t)st.st_mtime : 0;
+                if (json_array_append_new(tki->m_rotated_mtimes,
+                                          json_integer(mtime)) == -1) {
+                    json_array_remove(arr, json_array_size(arr) - 1);
+                    tki->m_rotated_keys_count--;
+                    fprintf(stderr, "Unable to append JSON (%s) to array; skipping\n", d->d_name);
+                    continue;
+                }
             }
         }
     }

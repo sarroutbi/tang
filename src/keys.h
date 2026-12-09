@@ -28,6 +28,15 @@ struct tang_keys_info {
     json_t* m_keys;               /* Regular keys. */
     json_t* m_rotated_keys;       /* Rotated keys. */
 
+    /* Modification times of the rotated key files, parallel to
+     * m_rotated_keys: the only generation record the key store
+     * keeps, since nothing else distinguishes which rotation hid
+     * which key. Consumers that must prefer recent generations (the
+     * KEM advertisement caps its retained signer set at the most
+     * recent ones) sort on it; a missing stat reads as 0, the oldest
+     * possible value. */
+    json_t* m_rotated_mtimes;
+
     json_t* m_payload;            /* Payload made of regular EC keys capable of
                                    * either signing+verifying or deriving new
                                    * keys (excludes KEM keys). */

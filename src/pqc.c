@@ -579,11 +579,23 @@ rec_kem_secure(json_t *tang_kem_priv, struct tang_keys_info *tki,
         || CRYPTO_memcmp(thp_buf, ek_digest, elen) != 0)
         goto cleanup;
 
+    /* clevis_kem_pub is client-supplied, and nothing before this
+     * point inspects its material: kty, alg, the parameter-set match
+     * and the permissions are structural checks, and the digest gate
+     * proves knowledge of the transport key, not of the client key.
+     * jose is the first to decode the pub member, and refuses it
+     * when it is missing, empty, truncated, oversized, invalid
+     * base64, of the wrong type or otherwise unusable. That refusal
+     * is the client's, like every other bad input this endpoint
+     * answers with 400 rather than 500, and it is anonymously
+     * reachable: a request passing the digest gate can be minted
+     * from the public key in /adv-kem alone, so garbage key material
+     * must not surface as a server fault. Material that still forms
+     * a valid key encapsulates normally; the client just cannot
+     * decapsulate the answer without the matching private key. */
     ret_encap = jose_jwk_kem_enc(NULL, clevis_kem_pub);
-    if (!ret_encap) {
-        status = HTTP_STATUS_INTERNAL_SERVER_ERROR;
+    if (!ret_encap)
         goto cleanup;
-    }
 
     const char *tang_transport_ct =
         json_string_value(json_object_get(ret_encap, "ct"));

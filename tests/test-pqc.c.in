@@ -2160,6 +2160,186 @@ test_rec_kem_secure_wrong_digest(void)
     remove_tempdir(tmpdir);
 }
 
+/* The key material of clevis_kem_pub is only decoded by jose, at
+ * encapsulation time: the checks before it -- kty, alg, the
+ * parameter-set match, the permissions -- are structural, and the
+ * digest gate proves knowledge of the transport key, not of the
+ * client key. A pub member that is missing, empty, truncated,
+ * oversized, invalid base64, of the wrong type or random bytes makes
+ * jose_jwk_kem_enc() fail, and the failure is the client's: every
+ * shape below carries a valid digest, mintable from the public key
+ * of the tang KEM key alone, so it must answer 400 like the rest of
+ * the endpoint's bad input, not 500. */
+static void
+test_rec_kem_secure_malformed_kem_pub(void)
+{
+    json_auto_t *priv = NULL;
+
+    if (!jose_jwk_gen(NULL,
+            (priv = json_pack("{s:s}", "alg", "ML-KEM-768")))) {
+        fprintf(stderr,
+                "No ML-KEM support, skipping rec_kem_secure tests\n");
+        return;
+    }
+
+    json_auto_t *pub = json_deep_copy(priv);
+    jose_jwk_pub(NULL, pub);
+
+    /* The matching digest, like a client minting a request from the
+     * advertisement: encapsulate against the tang public key and
+     * thumbprint the shared secret. */
+    json_auto_t *stored_enc = jose_jwk_kem_enc(NULL, pub);
+    ASSERT(stored_enc);
+    const char *clevis_kem_ct = json_string_value(
+        json_object_get(stored_enc, "ct"));
+    json_t *enc_key = json_object_get(stored_enc, "ss");
+    ASSERT(clevis_kem_ct && enc_key);
+
+    size_t dlen = jose_jwk_thp_buf(NULL, NULL, "S256", NULL, 0);
+    ASSERT(dlen != SIZE_MAX);
+    size_t elen = jose_b64_enc_buf(NULL, dlen, NULL, 0);
+    ASSERT(elen != SIZE_MAX);
+    uint8_t hash_buf[dlen];
+    char thp_buf[elen + 1];
+    ASSERT(jose_jwk_thp_buf(NULL, enc_key, "S256", hash_buf, dlen) == dlen);
+    ASSERT(jose_b64_enc_buf(hash_buf, dlen, thp_buf, elen) == elen);
+    thp_buf[elen] = '\0';
+
+    /* The transport that carries the inner payload. */
+    json_auto_t *fwd_enc = jose_jwk_kem_enc(NULL, pub);
+    ASSERT(fwd_enc);
+    const char *fwd_ct = json_string_value(json_object_get(fwd_enc, "ct"));
+    json_t *fwd_ss = json_object_get(fwd_enc, "ss");
+    ASSERT(fwd_ct && fwd_ss);
+
+    __attribute__((cleanup(cleanup_str))) char *tmpdir = copy_fixture();
+    ASSERT(tmpdir);
+    __attribute__((cleanup(cleanup_tang_keys_info)))
+        struct tang_keys_info *tki = read_keys(tmpdir);
+    ASSERT(tki);
+    __attribute__((cleanup(cleanup_str))) char *ecmr_kid =
+        find_key_thp_by_alg(tki, ECMR_ALG);
+    ASSERT(ecmr_kid);
+
+    const char *kem_kid = "test-kem-kid";
+
+    /* A real client public key, the base the malformed shapes derive
+     * from. */
+    json_auto_t *clevis_priv = json_pack("{s:s}", "alg", "ML-KEM-768");
+    ASSERT(clevis_priv && jose_jwk_gen(NULL, clevis_priv));
+    json_auto_t *clevis_pub = json_deep_copy(clevis_priv);
+    ASSERT(clevis_pub && jose_jwk_pub(NULL, clevis_pub));
+    const char *real_pub_b64 = json_string_value(
+        json_object_get(clevis_pub, "pub"));
+    ASSERT(real_pub_b64);
+    size_t real_pub_b64_len = strlen(real_pub_b64);
+
+    size_t raw_len = jose_b64_dec_buf(real_pub_b64, real_pub_b64_len,
+                                      NULL, 0);
+    ASSERT(raw_len != SIZE_MAX && raw_len > 0);
+    uint8_t *raw = malloc(raw_len);
+    ASSERT(raw);
+    ASSERT(jose_b64_dec_buf(real_pub_b64, real_pub_b64_len, raw,
+                            raw_len) == raw_len);
+
+    /* Every shape passes the structural checks -- kty AKP, a
+     * supported alg matching the tang key, the deriveKey permission
+     * -- and only fails when jose decodes the material. */
+    json_auto_t *pub_missing = json_pack("{s:s, s:s, s:[s]}",
+        "kty", "AKP", "alg", "ML-KEM-768",
+        "key_ops", "deriveKey");
+
+    json_auto_t *pub_empty = json_deep_copy(pub_missing);
+    ASSERT(pub_empty
+           && json_object_set_new(pub_empty, "pub", json_string("")) == 0);
+
+    json_auto_t *b64_half = jose_b64_enc(raw, raw_len / 2);
+    json_auto_t *pub_truncated = json_deep_copy(pub_missing);
+    ASSERT(b64_half && pub_truncated
+           && json_object_set(pub_truncated, "pub", b64_half) == 0);
+
+    uint8_t *oversized = malloc(raw_len + 2);
+    ASSERT(oversized);
+    memcpy(oversized, raw, raw_len);
+    oversized[raw_len] = 0x41;
+    oversized[raw_len + 1] = 0x41;
+    json_auto_t *b64_oversized = jose_b64_enc(oversized, raw_len + 2);
+    json_auto_t *pub_oversized = json_deep_copy(pub_missing);
+    ASSERT(b64_oversized && pub_oversized
+           && json_object_set(pub_oversized, "pub", b64_oversized) == 0);
+    free(oversized);
+
+    json_auto_t *pub_invalid_b64 = json_deep_copy(pub_missing);
+    ASSERT(pub_invalid_b64
+           && json_object_set_new(pub_invalid_b64, "pub",
+                                  json_string("****not-base64****")) == 0);
+
+    json_auto_t *pub_wrong_type = json_pack("{s:s, s:s, s:[s], s:i}",
+        "kty", "AKP", "alg", "ML-KEM-768",
+        "key_ops", "deriveKey", "pub", 12345);
+
+    for (size_t i = 0; i < raw_len; i++)
+        raw[i] = (uint8_t)(rand() & 0xff);
+    json_auto_t *b64_random = jose_b64_enc(raw, raw_len);
+    json_auto_t *pub_random = json_deep_copy(pub_missing);
+    ASSERT(b64_random && pub_random
+           && json_object_set(pub_random, "pub", b64_random) == 0);
+    free(raw);
+
+    json_t *shapes[] = {
+        pub_missing, pub_empty, pub_truncated, pub_oversized,
+        pub_invalid_b64, pub_wrong_type, pub_random,
+    };
+    const char *shape_names[] = {
+        "missing", "empty", "truncated", "oversized",
+        "invalid base64", "wrong type", "random bytes",
+    };
+
+    for (size_t i = 0; i < ARRAY_COUNT(shapes); i++) {
+        json_auto_t *inner = json_pack("{s:s, s:O, s:s}",
+            "clevis_kem_ct", clevis_kem_ct,
+            "clevis_kem_pub", shapes[i],
+            "ek_digest", thp_buf);
+        ASSERT_WITH_MSG(inner, "shape %s: packing the inner payload",
+                        shape_names[i]);
+
+        __attribute__((cleanup(str_cleanup))) char *inner_str =
+            json_dumps(inner, JSON_COMPACT);
+        ASSERT_WITH_MSG(inner_str, "shape %s: dumping the inner payload",
+                        shape_names[i]);
+
+        json_auto_t *hdr = build_enriched_header(ecmr_kid, kem_kid,
+                                                 "ML-KEM-768");
+        ASSERT_WITH_MSG(hdr, "shape %s: building the protected header",
+                        shape_names[i]);
+        ASSERT_WITH_MSG(jose_jwe_enc(NULL, hdr, NULL, fwd_ss,
+                                     inner_str, strlen(inner_str)),
+                        "shape %s: encrypting the inner payload",
+                        shape_names[i]);
+
+        __attribute__((cleanup(str_cleanup))) char *blob =
+            jwe_to_compact(hdr);
+        ASSERT_WITH_MSG(blob, "shape %s: serializing the blob",
+                        shape_names[i]);
+
+        char *out = NULL;
+        json_auto_t *req = json_pack("{s:s, s:s}",
+            "clevis_encrypted_blob", blob,
+            "clevis_transport_ct", fwd_ct);
+        ASSERT_WITH_MSG(req, "shape %s: packing the request",
+                        shape_names[i]);
+
+        int status = rec_kem_secure(priv, tki, kem_kid, req, &out);
+        ASSERT_WITH_MSG(status == HTTP_STATUS_BAD_REQUEST,
+                        "shape %s: expected 400, got %d",
+                        shape_names[i], status);
+        ASSERT_WITH_MSG(out == NULL,
+                        "shape %s: output set on failure", shape_names[i]);
+    }
+
+    remove_tempdir(tmpdir);
+}
+
 /* A suite declaring a stronger ML-KEM variant than the algorithm of the
  * KEM key selected through the path must be rejected (anti-downgrade). */
 static void
@@ -2715,6 +2895,7 @@ run_tests(void)
     test_rec_kem_secure_duplicate_payload_member();
     test_rec_kem_secure_bad_inner_fields();
     test_rec_kem_secure_wrong_digest();
+    test_rec_kem_secure_malformed_kem_pub();
     test_rec_kem_secure_suite_mismatch();
     test_rec_kem_secure_unknown_ecmr_kid();
     test_rec_kem_secure_clevis_alg_mismatch();

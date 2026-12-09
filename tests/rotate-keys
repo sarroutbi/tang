@@ -39,9 +39,16 @@ alg_keys () {
 tangd-keygen "${TMP}/db" sig exc
 valid_key_perm "${TMP}/db/sig.jwk"
 valid_key_perm "${TMP}/db/exc.jwk"
+# The scripts follow the tangd build, not only the installed jose: a
+# -Dpqc=disabled tangd hides the KEM endpoints, so tangd-keygen and
+# the rotation's optional variant loop leave every ML-KEM variant out
+# even when jose supports it.
 for alg in ${KEM_ALGS}; do
-    if jose_supports_alg "${alg}"; then
+    jose_supports_alg "${alg}" || continue
+    if build_has_pqc; then
         [ "$(alg_keys "${TMP}/db" "${alg}" | wc -l)" -eq 1 ]
+    else
+        [ "$(alg_keys "${TMP}/db" "${alg}" | wc -l)" -eq 0 ]
     fi
 done
 
@@ -51,7 +58,7 @@ old_exc_thp=$(jose jwk thp -i "${TMP}/db/exc.jwk")
 # Pretty-print one ML-KEM key ("alg": "..." with spaces): tangd loads
 # and advertises it normally, so the rotation logic must still detect
 # its algorithm and treat the variant as previously advertised.
-if jose_supports_alg ML-KEM-768; then
+if jose_supports_alg ML-KEM-768 && build_has_pqc; then
     sed -i 's/:/: /g' "$(alg_keys "${TMP}/db" ML-KEM-768)"
 fi
 
@@ -123,13 +130,16 @@ new_exc_jwk=$(alg_keys "${TMP}/db" ECMR)
 [ -n "${new_exc_jwk}" ]
 [ "$(jose jwk thp -i "${new_sig_jwk}")" != "${old_sig_thp}" ]
 for alg in ${KEM_ALGS}; do
-    if jose_supports_alg "${alg}"; then
+    jose_supports_alg "${alg}" || continue
+    if build_has_pqc; then
         [ "$(alg_keys "${TMP}/db" "${alg}" | wc -l)" -eq 1 ]
         new_kem_thp=$(jose jwk thp -i "$(alg_keys "${TMP}/db" "${alg}")")
         # The new ML-KEM keys are different from the rotated ones.
         case " $old_kem_thps " in
             *" ${new_kem_thp} "*) exit 1;;
         esac
+    else
+        [ "$(alg_keys "${TMP}/db" "${alg}" | wc -l)" -eq 0 ]
     fi
 done
 for f in "${TMP}/db"/*.jwk; do
@@ -263,8 +273,11 @@ tangd-rotate-keys -d "${TMP}/db" -v
 [ "$(jose jwk thp -i "$(alg_keys "${TMP}/db" ES512)")" != \
   "$(jose jwk thp -i "${new_sig_jwk}")" ]
 for alg in ${KEM_ALGS}; do
-    if jose_supports_alg "${alg}"; then
+    jose_supports_alg "${alg}" || continue
+    if build_has_pqc; then
         [ "$(alg_keys "${TMP}/db" "${alg}" | wc -l)" -eq 1 ]
+    else
+        [ "$(alg_keys "${TMP}/db" "${alg}" | wc -l)" -eq 0 ]
     fi
 done
 for f in "${TMP}/db"/*.jwk "${TMP}/db"/.*.jwk; do
@@ -316,8 +329,11 @@ mkdir -p "${TMP}/reldir"
 [ -n "$(alg_keys "${TMP}/reldir" ES512)" ]
 [ -n "$(alg_keys "${TMP}/reldir" ECMR)" ]
 for alg in ${KEM_ALGS}; do
-    if jose_supports_alg "${alg}"; then
+    jose_supports_alg "${alg}" || continue
+    if build_has_pqc; then
         [ "$(alg_keys "${TMP}/reldir" "${alg}" | wc -l)" -eq 1 ]
+    else
+        [ "$(alg_keys "${TMP}/reldir" "${alg}" | wc -l)" -eq 0 ]
     fi
 done
 for f in "${TMP}/reldir"/*.jwk; do
@@ -329,7 +345,10 @@ done
 # to an empty key store) must be detected as advertised by the
 # rotation, so a previously active ML-KEM variant is recreated instead
 # of being silently dropped. Seed a fresh keydir through that path
-# (tangd in one-shot stdin mode) instead of through tangd-keygen.
+# (tangd in one-shot stdin mode) instead of through tangd-keygen. The
+# daemon's auto-generation follows jose rather than the script gate,
+# so this holds on a -Dpqc=disabled build too: its tangd still
+# bootstraps what jose supports, and the rotation preserves it.
 mkdir -p "${TMP}/db-auto"
 printf 'GET /adv HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n' \
     | tangd "${TMP}/db-auto" >/dev/null 2>&1
@@ -350,7 +369,10 @@ done
 # FIPS) blocks generating keys for them. A variant that was NOT
 # advertised before the rotation is optional in that case: the
 # rotation completes with a warning and the variant is simply absent.
-if jose_supports_alg ML-KEM-512; then
+# Only meaningful on a build that serves hybrid keys: with PQC
+# disabled the scripts never write ML-KEM keys, so there is no
+# variant to degrade.
+if jose_supports_alg ML-KEM-512 && build_has_pqc; then
     # A package downgrade must also be fatal, not a silent skip: if
     # jose no longer lists an algorithm whose key was advertised, the
     # old key would be hidden with no replacement written and the

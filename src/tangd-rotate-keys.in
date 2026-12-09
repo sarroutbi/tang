@@ -55,6 +55,14 @@ set_perms() {
     fi
 }
 
+# Whether the tangd this script was configured with serves hybrid KEM
+# keys: with PQC disabled the KEM endpoints are hidden, so rotating in
+# new ML-KEM variants would only write private key material nothing
+# serves. Read by tangd-utils.sh, sourced next. (Variants a previous
+# tangd advertised are still recreated -- the rotation preserves the
+# store, it does not extend it.)
+TANGD_HAS_PQC=@build_has_pqc@
+
 # Shared helpers (e.g. algorithm support detection) live next to this
 # script, both in the build tree and when installed.
 . "$(dirname -- "$0")/tangd-utils.sh"

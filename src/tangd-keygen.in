@@ -37,6 +37,12 @@ set_perms() {
 
 [ $# -eq 3 ] && sig=$2 && exc=$3
 
+# Whether the tangd this script was configured with serves hybrid KEM
+# keys: a -Dpqc=disabled build hides the KEM endpoints, so
+# bootstrapping ML-KEM keys for it would only write private key
+# material nothing serves. Read by tangd-utils.sh, sourced next.
+TANGD_HAS_PQC=@build_has_pqc@
+
 # Shared helpers (e.g. algorithm support detection) live next to this
 # script, both in the build tree and when installed.
 . "$(dirname -- "$(readlink -f -- "$0")")/tangd-utils.sh"
@@ -58,17 +64,31 @@ echo "$jwe" > "$1/$exc.jwk"
 set_perms "$1/$exc.jwk"
 
 for alg in ${KEM_ALGS}; do
+    # A variant counts as existing only when one of its keys is
+    # servable, the way the daemon's own advertisement predicate
+    # decides: a broken ML-KEM key -- public-only, corrupt private
+    # member -- satisfies the alg check but never reaches /adv-kem,
+    # and the healing trigger counts ECMR-shape keys only, so without
+    # this check nothing but a rotation could repair the variant. The
+    # unusable file is left in place, like the hidden keys a rotation
+    # leaves behind, and only warned about.
     existing=""
+    unusable=""
     for f in "$1"/*.jwk; do
         [ -f "$f" ] || continue
-        if jwk_has_alg "$f" "$alg"; then
+        jwk_has_alg "$f" "$alg" || continue
+        if jwk_is_servable_kem "$f"; then
             existing="$f"
             break
         fi
+        unusable="$f"
     done
     if [ -n "$existing" ]; then
         echo "Skipping $alg key generation (already exists)" >&2
         continue
+    fi
+    if [ -n "$unusable" ]; then
+        echo "Unusable $alg key found (${unusable}); generating a replacement" >&2
     fi
     if ! alg_supported "$alg"; then
         echo "Skipping $alg key generation (not supported by jose)" >&2

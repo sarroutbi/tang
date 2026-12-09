@@ -107,6 +107,12 @@ if not pqc_feature.disabled()
     endif
 endif
 
+# Tell the configured scripts (tangd-keygen, tangd-rotate-keys) whether
+# this build serves hybrid KEM keys: a -Dpqc=disabled tangd hides the
+# KEM endpoints, so the scripts must not bootstrap ML-KEM keys it
+# could only leave unserved, whatever the installed jose supports.
+data.set('build_has_pqc', has_pqc ? '1' : '0')
+
 # libcrypto is only needed by the PQC (hybrid ML-KEM) code path: the
 # noop implementation used when jose lacks ML-KEM support does not use
 # OpenSSL, so the dependency is optional and only linked into tangd

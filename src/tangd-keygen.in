@@ -39,7 +39,7 @@ set_perms() {
 
 # Shared helpers (e.g. algorithm support detection) live next to this
 # script, both in the build tree and when installed.
-. "$(dirname -- "$0")/tangd-utils.sh"
+. "$(dirname -- "$(readlink -f -- "$0")")/tangd-utils.sh"
 
 THP_DEFAULT_HASH=S256     # SHA-256.
 

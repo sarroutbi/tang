@@ -18,6 +18,9 @@
  */
 
 #include <sys/stat.h>
+#include <sys/file.h>
+#include <fcntl.h>
+#include <errno.h>
 #include <stdlib.h>
 #include <string.h>
 #include <dirent.h>
@@ -40,6 +43,19 @@
 
 /* Default hash to use with JWK thumbprints (S256 = SHA-256). */
 #define DEFAULT_THP_HASH "S256"
+
+/* Lock file serializing the healing path (see heal_key_store()). It
+ * does not end in ".jwk", so load_keys() never mistakes it for a key,
+ * and it is never removed: unlinking a lock file lets a later process
+ * create and lock a fresh inode while a queued one still waits on the
+ * old one, and both would believe themselves the only writer. */
+#define HEALING_LOCK_FILENAME ".tangd-heal.lock"
+
+/* Prefix of the temporary files create_new_keys() stages new keys in
+ * before renaming them to their final names. The staged names do not
+ * end in ".jwk", so load_keys() skips them whatever state they are
+ * in. */
+#define STAGED_KEY_PREFIX ".tangd-keygen."
 
 static const char**
 supported_hashes(void)
@@ -506,6 +522,15 @@ struct key_spec {
 /* Number of elements in a fixed-size array. */
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 
+/* One key of the set create_new_keys() stages before publishing it:
+ * the temporary path the key is dumped into, and the final,
+ * thumbprint-named path it is renamed to once complete. */
+struct staged_key {
+    char temp[PATH_MAX];
+    char final[PATH_MAX];
+    int published;
+};
+
 static int
 create_new_keys(const char* jwkdir)
 {
@@ -520,15 +545,15 @@ create_new_keys(const char* jwkdir)
     for (int i = 0; kem_algorithms[i]; i++)
         specs[n++] = (struct key_spec){kem_algorithms[i], 1};
     specs[n] = (struct key_spec){NULL, 0};
-    char path[PATH_MAX];
 
-    /* Key paths, recorded as soon as writing them is attempted and
-     * removed again when a later key fails: a partial auto-generated
-     * key set must not be left behind, or the non-empty keydir would
-     * never trigger a regeneration and the server would stay wedged
-     * until the partial keys are removed by hand. */
-    char written[ARRAY_SIZE(specs)][PATH_MAX];
-    size_t nwritten = 0;
+    /* Staged keys, recorded as soon as writing them is attempted and
+     * removed again when a later step fails: a partial
+     * auto-generated key set must not be left behind, or the
+     * non-empty keydir would never trigger a regeneration and the
+     * server would stay wedged until the partial keys are removed by
+     * hand. */
+    struct staged_key staged[ARRAY_SIZE(specs)];
+    size_t nstaged = 0;
 
     int result = 1;
     mode_t old_umask = umask(0337);
@@ -548,43 +573,66 @@ create_new_keys(const char* jwkdir)
             result = 0;
             break;
         }
-        if (snprintf(path, PATH_MAX, "%s/%s.jwk", jwkdir, thp) < 0) {
+
+        /* Every key is staged under a temporary name and renamed to
+         * its final one only once complete: readers take no lock, so
+         * a key dumped straight to its final name could be read
+         * half-written, fail to parse and be skipped. The staged name
+         * carries the thumbprint, so processes generating keys
+         * concurrently never share one. */
+        struct staged_key* sk = &staged[nstaged];
+        if (snprintf(sk->temp, PATH_MAX, "%s/%s%s.tmp", jwkdir,
+                     STAGED_KEY_PREFIX, thp) >= PATH_MAX
+                || snprintf(sk->final, PATH_MAX, "%s/%s.jwk", jwkdir,
+                            thp) >= PATH_MAX) {
             fprintf(stderr, "Unable to prepare variable with file full path (%s)\n", thp);
             result = 0;
             break;
         }
-        path[sizeof(path) - 1] = '\0';
+        sk->published = 0;
         /* Recorded before the dump and the chmod: json_dump_file()
          * creates the path before it can fail, so recording only
          * after a successful dump would leave an unrecorded file
-         * behind on a write or close error. A truncated one is
-         * harmless -- load_keys() skips files that do not parse --
-         * but a close-time failure after the last write leaves a
-         * complete key, and an ECMR key alone would keep the healing
-         * trigger quiet while no signer exists, wedging the store on
-         * 500s. Unlinking a path that was never created is
-         * harmless. */
-        snprintf(written[nwritten], PATH_MAX, "%s", path);
-        nwritten++;
+         * behind on a write or close error -- a complete key, when
+         * the failure comes after the last write, that the cleanup
+         * below would then leave in the key directory. Unlinking a
+         * path that was never created is harmless. */
+        nstaged++;
         /* JSON_COMPACT matches the format the jose CLI writes, so the
          * key files are byte-identical no matter which path created
          * them (tangd auto-generation, tangd-keygen or an operator
          * using jose jwk gen). */
-        if (json_dump_file(jwk, path, JSON_COMPACT) == -1) {
-            fprintf(stderr, "Error saving JWK to file (%s)\n", path);
+        if (json_dump_file(jwk, sk->temp, JSON_COMPACT) == -1) {
+            fprintf(stderr, "Error saving JWK to file (%s)\n", sk->temp);
             result = 0;
             break;
         }
         /* Set 0440 permission for the new key. */
-        if (chmod(path, S_IRUSR | S_IRGRP) == -1) {
-            fprintf(stderr, "Unable to set permissions for JWK file (%s)\n", path);
+        if (chmod(sk->temp, S_IRUSR | S_IRGRP) == -1) {
+            fprintf(stderr, "Unable to set permissions for JWK file (%s)\n", sk->temp);
             result = 0;
             break;
         }
     }
+
+    /* Publish the whole set: the final names appear only here, so a
+     * failure above leaves the store exactly as it was, and a key
+     * visible at its final name is always a complete one. */
+    for (size_t i = 0; result == 1 && i < nstaged; i++) {
+        if (rename(staged[i].temp, staged[i].final) == -1) {
+            fprintf(stderr, "Error publishing JWK to file (%s)\n", staged[i].final);
+            result = 0;
+            break;
+        }
+        staged[i].published = 1;
+    }
+
     if (result == 0) {
-        for (size_t i = 0; i < nwritten; i++) {
-            unlink(written[i]);
+        /* Remove the staged keys again: the unpublished ones from
+         * their temporary names, the published ones from their final
+         * ones, so no partial key set is left behind. */
+        for (size_t i = 0; i < nstaged; i++) {
+            unlink(staged[i].published ? staged[i].final : staged[i].temp);
         }
     }
     umask(old_umask);
@@ -744,6 +792,96 @@ keys_satisfy_read_mode(const struct tang_keys_info* tki,
         && !payload_lacks_deriving_keys(tki);
 }
 
+/* True when the auto-generation must run: a store with no regular
+ * keys at all, or one no client could recover with. The healing
+ * trigger and the recheck under the healing lock share it, so the
+ * decision is the same wherever it is taken. */
+static int
+needs_new_keys(const struct tang_keys_info* tki)
+{
+    return tki->m_keys_count == 0 || store_lacks_deriving_keys(tki);
+}
+
+/* Take the exclusive healing lock on the key directory, creating the
+ * lock file when the store is healed for the first time. Returns the
+ * locked file descriptor, or -1 when the lock cannot be taken. */
+static int
+lock_healing(const char* jwkdir)
+{
+    char lockpath[PATH_MAX];
+    if (snprintf(lockpath, PATH_MAX, "%s/%s", jwkdir,
+                 HEALING_LOCK_FILENAME) >= PATH_MAX) {
+        fprintf(stderr, "Unable to prepare the healing lock path\n");
+        return -1;
+    }
+
+    int fd = open(lockpath, O_RDWR | O_CREAT | O_CLOEXEC, S_IRUSR | S_IWUSR);
+    if (fd < 0) {
+        fprintf(stderr, "Unable to open the healing lock (%s): %s\n",
+                lockpath, strerror(errno));
+        return -1;
+    }
+
+    /* Exclusive and blocking: the queued processes are connection
+     * handlers whose only reason to be here is the broken store --
+     * waiting for the winner to repair it and then reading the
+     * healed store is exactly what their request needs. */
+    if (flock(fd, LOCK_EX) == -1) {
+        fprintf(stderr, "Unable to lock the healing lock (%s): %s\n",
+                lockpath, strerror(errno));
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+/* Repair a store that tripped the healing condition.
+ *
+ * tangd runs one process per connection, so when several requests
+ * hit such a store at once, every process sees the same snapshot and
+ * would write a full key set of its own. The file names are
+ * thumbprints of independently generated keys, so the racing sets do
+ * not collide or corrupt each other -- the store only proliferates,
+ * and anonymous traffic alone would keep growing the key set and the
+ * advertisement. The lock makes exactly one process win: the others
+ * queue behind it, re-read the store under the lock, find it healed
+ * and generate nothing.
+ *
+ * A store whose directory cannot host the lock file is still
+ * repaired, unlocked and best-effort, exactly as before the lock
+ * existed: refusing to heal it would trade a rare proliferation for
+ * a certain outage. */
+static int
+heal_key_store(const char* jwkdir)
+{
+    int lockfd = lock_healing(jwkdir);
+    if (lockfd == -1) {
+        return create_new_keys(jwkdir);
+    }
+
+    /* The snapshot that triggered the healing was taken without the
+     * lock: a process that held the lock before us may have healed
+     * the store in the meantime, so decide again under the lock
+     * before generating anything. */
+    int healed = 1;
+    struct tang_keys_info* tki = load_keys(jwkdir);
+    if (!tki) {
+        healed = 0;
+    } else {
+        int still_needs_new_keys = needs_new_keys(tki);
+        free_tang_keys_info(tki);
+        if (still_needs_new_keys) {
+            healed = create_new_keys(jwkdir);
+        }
+    }
+
+    /* Closing the descriptor releases the lock for the next queued
+     * process, which re-reads the healed store and skips the
+     * generation. */
+    close(lockfd);
+    return healed;
+}
+
 static struct tang_keys_info*
 read_keys_in_mode(const char* jwkdir, keys_read_mode mode)
 {
@@ -752,13 +890,16 @@ read_keys_in_mode(const char* jwkdir, keys_read_mode mode)
         return NULL;
     }
 
-    if (tki->m_keys_count == 0 || store_lacks_deriving_keys(tki)) {
+    if (needs_new_keys(tki)) {
         /* Let's attempt to create a new pair of keys. */
         free_tang_keys_info(tki);
-        if (!create_new_keys(jwkdir)) {
+        if (!heal_key_store(jwkdir)) {
             return NULL;
         }
         tki = load_keys(jwkdir);
+        if (!tki) {
+            return NULL;
+        }
     }
 
     if (!prepare_payload_and_sign(tki)

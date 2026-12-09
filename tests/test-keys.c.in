@@ -18,6 +18,7 @@
  */
 
 #include <jansson.h>
+#include <sys/wait.h>
 
 /* Fault injection for create_new_keys' rollback: the key paths are
  * random thumbprints, so a save failure at a later key cannot be
@@ -189,6 +190,29 @@ count_dir_files(const char* dirpath)
     return files;
 }
 
+/* Number of entries in @dirpath whose name ends in @suffix, or -1
+ * when it cannot be opened. */
+static int
+count_dir_files_with_suffix(const char* dirpath, const char* suffix)
+{
+    DIR* dir = opendir(dirpath);
+    if (!dir) {
+        return -1;
+    }
+    int files = 0;
+    struct dirent* d;
+    size_t suffix_len = strlen(suffix);
+    while ((d = readdir(dir)) != NULL) {
+        size_t name_len = strlen(d->d_name);
+        if (name_len >= suffix_len
+                && strcmp(&d->d_name[name_len - suffix_len], suffix) == 0) {
+            files++;
+        }
+    }
+    closedir(dir);
+    return files;
+}
+
 /* The rollback must remove the keys written before a later one fails:
  * a partial key set left behind would look like a populated keydir to
  * the regeneration trigger and wedge the store. The save failure is
@@ -229,10 +253,8 @@ test_create_new_keys_rollback(void)
 /* A close-time failure after the last write leaves a complete, valid
  * key on disk that json_dump_file() nonetheless reports as failed:
  * the rollback must unlink that one too. With the path recorded only
- * after a successful dump, the key would stay behind unrecorded --
- * an ECMR key left alone would keep the healing trigger quiet (the
- * store "has" a deriving key) while no signer exists, and every
- * request would answer 500. */
+ * after a successful dump, the key would stay behind unrecorded, a
+ * stray staged file in the key directory. */
 static void
 test_create_new_keys_rollback_complete_file(void)
 {
@@ -802,6 +824,101 @@ test_read_keys_partial_store_regenerates(void)
                     tki2->m_keys_count, tki->m_keys_count);
 
     remove_tempdir(newdir);
+    umask(old_umask);
+}
+
+/* tangd runs one process per connection, so when several requests hit
+ * a store that trips the healing condition, every process sees the
+ * same snapshot and -- without mutual exclusion -- writes a full key
+ * set of its own. The file names are thumbprints of independently
+ * generated keys, so the racing sets do not collide: the store only
+ * proliferates, and anonymous traffic alone grows the key set and the
+ * advertisement. The healing lock must make exactly one racer
+ * generate; the others queue behind it, re-read the store under the
+ * lock, and find it healed. */
+static void
+test_read_keys_concurrent_healing(void)
+{
+    mode_t old_umask = umask(0022);
+    __attribute__((cleanup(cleanup_str))) char* newdir = create_tempdir();
+    ASSERT(newdir);
+
+    /* A signing key without a deriving key: exactly the store that
+     * trips the healing condition, like the ES512-only store of the
+     * field report. */
+    json_auto_t* sig = jwk_generate("ES512");
+    ASSERT(sig);
+    char sig_path[PATH_MAX];
+    snprintf(sig_path, PATH_MAX, "%s/sig.jwk", newdir);
+    ASSERT(json_dump_file(sig, sig_path, 0) == 0);
+
+    /* One full key set, generated aside, tells the test how many
+     * files a single healing adds on this jose: the ML-KEM variants
+     * are optional and depend on its support. */
+    __attribute__((cleanup(cleanup_str))) char* scratch = create_tempdir();
+    ASSERT(scratch);
+    ASSERT(create_new_keys(scratch));
+    int set_size = count_dir_files_with_suffix(scratch, ".jwk");
+    ASSERT_WITH_MSG(set_size >= 2,
+                    "a full key set has at least 2 keys, got %d", set_size);
+    /* No staging file was left behind. */
+    ASSERT(count_dir_files(scratch) == set_size);
+
+    /* The racers start together behind a pipe barrier, so they all
+     * observe the unhealed snapshot instead of trailing behind the
+     * winner's repair. Each one is what a tangd connection process
+     * is: a single read of the key store. */
+    enum { RACERS = 8 };
+    int barrier[2];
+    ASSERT(pipe(barrier) == 0);
+    pid_t racer[RACERS];
+    for (int i = 0; i < RACERS; i++) {
+        racer[i] = fork();
+        ASSERT_WITH_MSG(racer[i] >= 0, "fork %d failed", i);
+        if (racer[i] == 0) {
+            char release;
+            close(barrier[1]);
+            ssize_t received = read(barrier[0], &release, 1);
+            close(barrier[0]);
+            if (received != 1) {
+                _exit(2);
+            }
+            struct tang_keys_info* tki = read_keys(newdir);
+            int ok = tki && tki->m_keys_count >= 2;
+            free_tang_keys_info(tki);
+            _exit(ok ? 0 : 1);
+        }
+    }
+    close(barrier[0]);
+    for (int i = 0; i < RACERS; i++) {
+        ASSERT(write(barrier[1], "x", 1) == 1);
+    }
+    close(barrier[1]);
+
+    for (int i = 0; i < RACERS; i++) {
+        int status = 0;
+        ASSERT_WITH_MSG(waitpid(racer[i], &status, 0) == racer[i],
+                        "waiting for racer %d failed", i);
+        ASSERT_WITH_MSG(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+                        "racer %d did not read a usable key store", i);
+    }
+
+    /* Exactly one key set was added to the store. */
+    int keys = count_dir_files_with_suffix(newdir, ".jwk");
+    ASSERT_WITH_MSG(keys == 1 + set_size,
+                    "concurrent healing left %d keys behind; expected the "
+                    "original one plus a single new key set of %d",
+                    keys, set_size);
+    /* Nothing else either: proliferated key sets and leftover
+     * staging files would show up here, next to the healing lock. */
+    int files = count_dir_files(newdir);
+    ASSERT_WITH_MSG(files == 1 + set_size + 1,
+                    "concurrent healing left %d files behind; expected the "
+                    "original key, one new key set of %d files, and the "
+                    "healing lock", files, set_size);
+
+    remove_tempdir(newdir);
+    remove_tempdir(scratch);
     umask(old_umask);
 }
 
@@ -1817,6 +1934,7 @@ run_tests(void)
     test_read_keys_with_advertised_akp();
     test_read_keys_with_public_only_akp();
     test_read_keys_partial_store_regenerates();
+    test_read_keys_concurrent_healing();
     test_read_keys_public_only_exc_not_advertised();
     test_read_keys_public_only_exc_heals();
     test_read_keys_no_signing_keys();

@@ -586,16 +586,55 @@ test_find_jws_kem_by_thp_rotated_signer(void)
     remove_tempdir(tmpdir);
 }
 
+/* The modification-time rank backdated onto the i-th created hidden
+ * signer of a set of @total: the first created gets the newest time
+ * (@total - 1), the second the oldest (0), the third the second
+ * newest, and so on -- interleaved against the creation order, so no
+ * directory listing order can agree with the time order. See
+ * test_find_jws_kem_by_thp_signer_cap(). */
+static size_t
+signer_cap_mtime_rank(size_t i, size_t total)
+{
+    return (i % 2 == 0) ? (total - 1 - i / 2) : (i / 2);
+}
+
 /* The retained signer set is capped at the most recent generations:
  * every rotation adds a signer, and the endpoint is fetched through
  * public thumbprints, so an unbounded set would grow both the CPU
  * and the response size without bound with the rotation count. The
- * cap keeps the newest generations -- the ones a binding is most
- * likely to come from -- and drops the oldest, whose keys stay on
- * disk and recoverable; they only lose this fetch's signature. */
+ * cap must order the generations by file modification time alone --
+ * nothing else records which rotation hid which key -- whatever
+ * order the directory listing hands them over in.
+ *
+ * The hidden keys below are created in one order and only then
+ * backdated, in a deliberately interleaved one: the first created
+ * gets the newest time, the second the oldest, the third the second
+ * newest, and so on. The set the cap must admit is then no contiguous
+ * run of the creation order, so no directory listing -- newest first,
+ * as tmpfs returns it, oldest first, or hashed, as ext4 and zfs do --
+ * can feed an unsorted scan the same set, and the per-generation
+ * verification below fails for whichever generations the order
+ * misplaced. (A plain reversal, the most obvious disagreement, does
+ * not do that: the admitted set would still be a contiguous prefix
+ * of the creation order, and an oldest-first listing would reproduce
+ * it.)
+ *
+ * The expected numbers are literals on purpose, not reads of
+ * MAX_RETAINED_SIGNERS through the included pqc.c: the cap is a
+ * documented trade-off, and changing it must fail this test loudly
+ * instead of silently rescaling it. */
 static void
 test_find_jws_kem_by_thp_signer_cap(void)
 {
+    /* Eight generations beyond the cap, so the cap actually drops
+     * some; the cap itself is the literal of the trade-off. */
+    enum { EXPECTED_CAP = 32, BEYOND_CAP = 8 };
+
+    ASSERT_WITH_MSG(MAX_RETAINED_SIGNERS == EXPECTED_CAP,
+                    "MAX_RETAINED_SIGNERS is %d now: update this test "
+                    "and the documented trade-off",
+                    MAX_RETAINED_SIGNERS);
+
     __attribute__((cleanup(str_cleanup))) char *tmpdir = create_tempdir();
     ASSERT(tmpdir);
 
@@ -617,33 +656,30 @@ test_find_jws_kem_by_thp_signer_cap(void)
         dump_jwk_to_dir(kem, tmpdir);
     ASSERT(kem_thp);
 
-    /* More rotated signers than the cap admits, hidden with staggered
-     * modification times: generation 0 is the oldest, the last one
-     * the newest, and the directory order they are read in is
-     * arbitrary -- the cap must order by the times alone. */
-    enum { EXTRA_GENERATIONS = 8 };
-    size_t rotations = MAX_RETAINED_SIGNERS + EXTRA_GENERATIONS;
-    time_t base = time(NULL) - (time_t)(10 * rotations)
-        - EXTRA_GENERATIONS;
-
-    json_auto_t *oldest = NULL;
-    json_auto_t *newest = NULL;
-    for (size_t i = 0; i < rotations; i++) {
+    /* Create every hidden signer first, in creation order; the
+     * keys are kept for the per-generation verification below. */
+    json_t *generation[EXPECTED_CAP + BEYOND_CAP];
+    for (size_t i = 0; i < ARRAY_COUNT(generation); i++) {
         json_auto_t *rotated = json_pack("{s:s}", "alg", "ES512");
         ASSERT(rotated && jose_jwk_gen(NULL, rotated));
         __attribute__((cleanup(str_cleanup))) char *thp =
             dump_hidden_jwk_to_dir(rotated, tmpdir);
         ASSERT(thp);
-        set_hidden_jwk_mtime(tmpdir, thp,
-                             base + (time_t)(10 * i));
-        if (i == 0) {
-            oldest = json_incref(rotated);
-        }
-        if (i == rotations - 1) {
-            newest = json_incref(rotated);
-        }
+        generation[i] = json_incref(rotated);
     }
-    ASSERT(oldest && newest);
+
+    /* And only then backdate them, interleaved against the creation
+     * order (see the comment above the test). */
+    time_t base = time(NULL)
+        - (time_t)(10 * ARRAY_COUNT(generation)) - BEYOND_CAP;
+    for (size_t i = 0; i < ARRAY_COUNT(generation); i++) {
+        __attribute__((cleanup(str_cleanup))) char *thp =
+            jwk_thumbprint(generation[i], "S256");
+        ASSERT(thp);
+        set_hidden_jwk_mtime(tmpdir, thp,
+                             base + (time_t)(10 * signer_cap_mtime_rank(
+                                 i, ARRAY_COUNT(generation))));
+    }
 
     __attribute__((cleanup(cleanup_tang_keys_info)))
         struct tang_keys_info *tki = read_keys(tmpdir);
@@ -659,29 +695,34 @@ test_find_jws_kem_by_thp_signer_cap(void)
     json_auto_t *signed_keys = find_jws_kem_by_thp(tki, kem_thp);
     ASSERT(signed_keys);
 
-    /* Exactly the active signers plus the cap: no signature per
-     * accumulated rotation beyond it. */
+    /* One literal, so a changed cap fails here instead of rescaling
+     * the test: the active signer plus the documented cap. */
     json_t *signatures = json_object_get(signed_keys, "signatures");
     ASSERT(signatures);
-    ASSERT_WITH_MSG(json_array_size(signatures)
-                    == json_array_size(tki->m_sign) + MAX_RETAINED_SIGNERS,
-                    "got %zu signatures, expected %zu active + cap of %d",
-                    json_array_size(signatures),
-                    json_array_size(tki->m_sign),
-                    MAX_RETAINED_SIGNERS);
+    ASSERT_WITH_MSG(json_array_size(signatures) == 1 + EXPECTED_CAP,
+                    "got %zu signatures, expected 1 active + the cap "
+                    "of %d", json_array_size(signatures), EXPECTED_CAP);
 
-    /* The newest generation signs; the oldest, beyond the cap, does
-     * not. */
-    json_auto_t *newest_pub = json_deep_copy(newest);
-    json_auto_t *oldest_pub = json_deep_copy(oldest);
-    ASSERT(newest_pub && oldest_pub);
-    ASSERT(jose_jwk_pub(NULL, newest_pub));
-    ASSERT(jose_jwk_pub(NULL, oldest_pub));
-    ASSERT_WITH_MSG(jose_jws_ver(NULL, signed_keys, NULL, newest_pub, 1),
-                    "the newest retained signer was dropped by the cap");
-    ASSERT_WITH_MSG(!jose_jws_ver(NULL, signed_keys, NULL, oldest_pub, 1),
-                    "a signer beyond the cap still signs");
+    /* The complete check: exactly the generations carrying the
+     * newest EXPECTED_CAP modification times sign, and only those.
+     * The total count above cannot tell which set was admitted; this
+     * can, and it is what an unsorted scan gets wrong. */
+    for (size_t i = 0; i < ARRAY_COUNT(generation); i++) {
+        json_auto_t *pub = json_deep_copy(generation[i]);
+        ASSERT(pub && jose_jwk_pub(NULL, pub));
+        size_t rank = signer_cap_mtime_rank(i, ARRAY_COUNT(generation));
+        int expected = rank >= ARRAY_COUNT(generation) - EXPECTED_CAP;
+        int verified = jose_jws_ver(NULL, signed_keys, NULL, pub, 1);
+        ASSERT_WITH_MSG(verified == expected,
+                        "generation %zu (mtime rank %zu) %s the "
+                        "response, expected it to %s",
+                        i, rank, verified ? "signs" : "does not sign",
+                        expected ? "sign" : "not sign");
+    }
 
+    for (size_t i = 0; i < ARRAY_COUNT(generation); i++) {
+        json_decref(generation[i]);
+    }
     remove_tempdir(tmpdir);
 }
 
